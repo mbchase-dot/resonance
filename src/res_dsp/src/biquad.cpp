@@ -39,10 +39,13 @@ BiquadCoeffs second_order(FilterType t, double s, double c, double two_q, double
     }
     case FilterType::LowShelf:
     case FilterType::HighShelf: {
-        // S is clamped to [0.05, 50] and the square root's argument to >= 0 (large S with large
-        // gain has no real solution). root = 2 sqrt(A) alpha.
+        // S is clamped to [0.05, 50]. The square root's argument is A / Q^2, where Q is the shelf's
+        // resonance. A large S with a large gain makes it zero or negative: poles on the unit
+        // circle, a filter that never stops ringing. Q therefore ends at kMaxShelfQ.
+        // root = 2 sqrt(A) alpha.
         const double slope = std::clamp(0.5 * two_q, 0.05, 50.0);
-        const double root = sw * std::sqrt(std::max(((A * A + 1.0) * (1.0 - slope) + 2.0 * A * slope) / slope, 0.0));
+        const double root = sw * std::sqrt(std::max(((A * A + 1.0) * (1.0 - slope) + 2.0 * A * slope) / slope,
+                                                    A / (kMaxShelfQ * kMaxShelfQ)));
         const double k = t == FilterType::LowShelf ? cw : -cw;     // a high shelf mirrors a low one
         const double sign = t == FilterType::LowShelf ? 1.0 : -1.0;
         const double p = A + 1.0, m = A - 1.0;
@@ -85,7 +88,6 @@ int pass_filter_sections(int slope_db, double q, std::array<double, kMaxSections
 }
 
 bool is_pass(FilterType t) noexcept { return t == FilterType::LowPass || t == FilterType::HighPass; }
-constexpr double kMinQ = 0.025;
 } // namespace
 
 std::complex<double> BiquadCoeffs::response(double w) const noexcept {

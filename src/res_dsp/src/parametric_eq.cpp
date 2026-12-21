@@ -141,17 +141,17 @@ void ParametricEq::set_param(ParamId id, double v) noexcept {
     };
     switch (id % kBandStride) {
     case kFreq: {
-        const double f = std::clamp(v, 10.0, 24000.0);
+        const double f = std::clamp(v, kMinFreqHz, kMaxFreqHz);
         move(b.target.freq_hz, b.freq, f, design_freq(f));
         break;
     }
     case kQ: {
-        const double q = std::clamp(v, 0.025, 40.0);
+        const double q = std::clamp(v, kMinQ, kMaxQ);
         move(b.target.q, b.q, q, q);
         break;
     }
     case kGain: {
-        const double g = std::clamp(v, -30.0, 30.0);
+        const double g = std::clamp(v, -kMaxGainDb, kMaxGainDb);
         // An enabled band resting at 0 dB starts running from there.
         if (g != b.target.gain_db && b.live.enabled && has_gain(b.live.type)) b.running = true;
         move(b.target.gain_db, b.gain, g, g);

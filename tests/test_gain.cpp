@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -52,6 +53,27 @@ TEST_CASE("Gain ramps smoothly to -6 dB with no step larger than the ramp increm
     // 20 ms at 48 kHz = 960 frames; each step is (1 - target) / 960.
     const double max_step = (1.0 - target) / 960.0 + 1e-12;
     for (std::size_t i = 1; i < ones.size(); ++i) CHECK(std::abs(ones[i] - ones[i - 1]) <= max_step);
+}
+
+TEST_CASE("Gain moves in a straight line over 20 ms, starting from the old value") {
+    GainEffect g;
+    Arena arena(1024);
+    REQUIRE(g.prepare({48000.0, 1, 4096}, arena));
+    double from = 1.0;
+    for (double db : {-6.0, 12.0, -60.0, 0.0}) {
+        g.set_param(GainEffect::kGainDb, db);
+        const double to = std::pow(10.0, db / 20);
+        std::vector<double> x(1920, 1.0);
+        double* p = x.data();
+        Block b(&p, 1, 1920);
+        g.process(b);
+        double worst = 0;
+        for (std::size_t i = 0; i < x.size(); ++i) // 20 ms at 48 kHz = 960 frames
+            worst = std::max(worst, std::abs(x[i] - (from + (to - from) * std::min(1.0, double(i + 1) / 960))));
+        CAPTURE(db);
+        CHECK(worst < 1e-12);
+        from = to;
+    }
 }
 
 TEST_CASE("Gain clamps out-of-range values") {

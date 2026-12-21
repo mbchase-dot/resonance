@@ -23,8 +23,8 @@ namespace res::dsp {
 
 // Largest gain in dB of the filters in series, at any frequency from 0 Hz to Nyquist. Never
 // below 0. Accurate to 0.001 dB however narrow the peak is: the search follows the filters'
-// poles and zeros instead of a fixed frequency grid. Filters with NaN or infinite values are
-// left out, as the EQ ignores such values too.
+// poles and zeros instead of a fixed frequency grid. Always finite: filters with NaN or infinite
+// values are left out and values outside the EQ's range count as the nearest limit, as in the EQ.
 double max_boost_db(std::span<const FilterSpec> filters, double sample_rate);
 
 // Pre-amp gain in dB: -max_boost_db(), or override_db when the user set their own value.

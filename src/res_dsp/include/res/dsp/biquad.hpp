@@ -50,6 +50,16 @@ private:
     BiquadState state_;
 };
 
+// What the EQ accepts. Values outside are held at the nearest limit.
+inline constexpr double kMinFreqHz = 10.0, kMaxFreqHz = 24000.0;
+inline constexpr double kMaxGainDb = 30.0; // and -kMaxGainDb
+inline constexpr double kMinQ = 0.025, kMaxQ = 40.0;
+
+// Highest resonance of a shelf. How steep a shelf can get depends on its gain (S up to 5.03 at
+// 12 dB, 1.90 at 24 dB). At that slope it would ring forever, so from this Q on it gets no
+// steeper. The sharpest peak band rings just as long (Q 40 at +30 dB): 60 dB down in 500 cycles.
+inline constexpr double kMaxShelfQ = 225.0;
+
 struct FilterSpec {
     FilterType type = FilterType::Peak;
     double freq_hz = 1000.0;

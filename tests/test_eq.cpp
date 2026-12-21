@@ -267,6 +267,83 @@ TEST_CASE("EQ with nothing to do is bit-identical (null test)") {
     CHECK(same_bits(s.r, ref.r));
 }
 
+TEST_CASE("L2: every shelf the EQ accepts is stable, and one that can't get steeper still rings out") {
+    // Stable: the roots of z^2 + a1 z + a2 are inside the unit circle. The slowest decay allowed
+    // is that of the sharpest peak band the EQ accepts, a pole Q of 40 * 10^(30/40) = 225.
+    for (double fs : {44100.0, 192000.0}) {
+        for (const auto type : {FilterType::LowShelf, FilterType::HighShelf}) {
+            for (double hz : {10.0, 1000.0, 20000.0}) {
+                for (double gain = -30; gain <= 30; gain += 1.5) {
+                    for (double q = 0.025; q < 41; q *= 1.1) {
+                        const FilterSpec f{type, hz, gain, std::min(q, 40.0), 12};
+                        const BiquadCoeffs c = design(f, fs).sections[0];
+                        const double A = std::pow(10.0, gain / 40);
+                        // The poles sit a factor sqrt(A) from the corner frequency. a2 is their
+                        // radius squared: the decay per sample is exp(-sin(w) / 2Q).
+                        const double w = 2 * std::atan(std::tan(kPi * hz / fs) * (type == FilterType::LowShelf ? 1 / std::sqrt(A) : std::sqrt(A)));
+                        const double slowest = std::exp(-std::sin(w) / 226);
+                        const bool stable = std::abs(c.a2) < 1 && std::abs(c.a1) < 1 + c.a2;
+                        if (stable && c.a2 <= slowest) continue;
+                        CAPTURE(fs);
+                        CAPTURE(static_cast<int>(type));
+                        CAPTURE(hz);
+                        CAPTURE(gain);
+                        CAPTURE(f.q);
+                        CAPTURE(c.a2);
+                        CHECK(stable);
+                        CHECK(c.a2 <= slowest);
+                    }
+                }
+            }
+        }
+    }
+    // The running effect: a tone burst, then silence.
+    for (const auto type : {FilterType::LowShelf, FilterType::HighShelf}) {
+        for (double gain : {-30.0, -12.0, 12.0, 30.0}) {
+            for (double q : {5.1, 10.0, 40.0}) {
+                ParametricEq eq;
+                Arena a(64);
+                REQUIRE(eq.prepare({48000, 2, 480}, a));
+                set_band(eq, 0, {type, 1000, gain, q, 12});
+                const auto burst = [](std::size_t i) { return i < 4800 ? 0.2 * std::sin(2 * kPi * 1000 * double(i) / 48000) : 0.0; };
+                const auto out = run(eq, 48000 * 3, 480, burst, burst);
+                const auto level = [&](double at) {
+                    double top = 0;
+                    for (std::size_t i = 0; i < 2400; ++i) top = std::max(top, std::abs(out.l[static_cast<std::size_t>(at * 48000) + i]));
+                    return dbfs(top);
+                };
+                CAPTURE(static_cast<int>(type));
+                CAPTURE(gain);
+                CAPTURE(q);
+                // 60 dB per 495 cycles (Q 225) of the lowest pole here, 1000 / 10^(30/80) = 422 Hz.
+                CHECK(level(2.5) < std::max(level(1.0) - 76, -300.0));
+                CHECK(level(2.5) < -100);
+            }
+        }
+    }
+}
+
+TEST_CASE("L2: shelves up to the steepest slope for their gain keep their exact response") {
+    for (double gain : {-30.0, -12.0, 3.0, 6.0, 12.0, 24.0}) {
+        for (double resonance : {0.3, 0.7, 5.0, 40.0, 200.0}) { // Q; the slope that gives it follows
+            const double A = std::pow(10.0, gain / 40);
+            const double slope = 1 / (1 + (1 / (resonance * resonance) - 2) / (A + 1 / A));
+            if (slope > 40) continue; // out of the EQ's range
+            for (const auto type : {FilterType::LowShelf, FilterType::HighShelf}) {
+                const FilterSpec f{type, 1000, gain, slope, 12};
+                const SectionSet s = design(f, 48000);
+                CAPTURE(static_cast<int>(type));
+                CAPTURE(gain);
+                CAPTURE(resonance);
+                for (double hz = 100; hz < 10000; hz *= 1.02) {
+                    const auto want = reference_response(f, hz, 48000);
+                    CHECK(std::abs(s.response(2 * kPi * hz / 48000) - want) < 1e-6 * std::max(1.0, std::abs(want)));
+                }
+            }
+        }
+    }
+}
+
 // --- Zipper noise -------------------------------------------------------------------------
 
 namespace {
@@ -331,6 +408,34 @@ TEST_CASE("Zipper noise: frequency and Q sweeps stay within -90 dBFS of a per-sa
         const double r = zipper_residual_dbfs(c.from, c.field, c.to, c.tone_hz, 480);
         MESSAGE(c.name << ": " << r << " dBFS");
         CHECK(r < -90);
+    }
+}
+
+TEST_CASE("A band going back to 0 dB rings out undisturbed on every channel, with or without sound on the others") {
+    // One channel plays, the other is silent. The reference never stops filtering.
+    const FilterSpec from{FilterType::Peak, 100, 12, 10, 12};
+    const double fs = 48000;
+    const Signal x = tone(0.25, 100, fs), silence = [](std::size_t) { return 0.0; };
+    for (bool left : {true, false}) {
+        ParametricEq eq;
+        Arena a(64);
+        REQUIRE(eq.prepare({fs, 2, 480}, a));
+        set_band(eq, 0, from);
+        const std::size_t warm = 24000, ramp = 960;
+        const auto out = run(eq, 48000, 480, left ? x : silence, left ? silence : x, [&](std::size_t at) {
+            if (at == warm) eq.set_param(P::param(0, P::kGain), 0);
+        });
+        res::test::ReferenceBand ref;
+        FilterSpec f = from;
+        double worst = 0;
+        for (std::size_t i = 0; i < out.l.size(); ++i) {
+            if (i >= warm) f.gain_db = 12 * std::max(0.0, 1 - double(i - warm + 1) / double(ramp));
+            const double y = ref.process(x(i), f, fs);
+            if (i >= warm) worst = std::max(worst, std::abs((left ? out.l[i] : out.r[i]) - y));
+        }
+        CAPTURE(left);
+        CHECK(dbfs(worst) < -90);
+        CHECK(*std::max_element(left ? out.r.begin() : out.l.begin(), left ? out.r.end() : out.l.end()) == 0.0);
     }
 }
 
@@ -472,6 +577,41 @@ TEST_CASE("No change clicks: random parameter changes on a low tone, without all
     // Measured: 0.0004, from 20 ms ramps that start on a crest. A step of 0.001 (-60 dBFS) fails.
     CHECK(roughness(out.l, 0, out.l.size()) < 0.001);
     CHECK(roughness(out.r, 0, out.r.size()) < 0.001);
+}
+
+TEST_CASE("A discrete change taken back before the fade-out ends turns the fade around") {
+    // 3 ms out of a 10 ms fade-out, then 10 ms back in, with the filter running on all the while.
+    const double fs = 48000;
+    const FilterSpec f{FilterType::Peak, 300, 12, 2, 12};
+    const auto x = tone(0.2, 300, fs);
+    struct Change {
+        P::Field field;
+        double value, original;
+    };
+    for (const Change& c : {Change{P::kType, 2, 0}, Change{P::kEnabled, 0, 1}, Change{P::kTarget, 1, 0}}) {
+        ParametricEq eq;
+        Arena a(64);
+        REQUIRE(eq.prepare({fs, 2, 48}, a));
+        eq.set_param(P::kChannelMode, 1);
+        set_band(eq, 0, f);
+        const std::size_t out_at = 24000, back_at = out_at + 144, in_at = back_at + 480;
+        const auto y = run(eq, 28800, 48, x, x, [&](std::size_t at) {
+            if (at == out_at) eq.set_param(P::param(0, c.field), c.value);
+            if (at == back_at) eq.set_param(P::param(0, c.field), c.original);
+        });
+        res::test::ReferenceBand ref;
+        double worst = 0;
+        for (std::size_t i = 0; i < y.l.size(); ++i) {
+            const double wet = ref.process(x(i), f, fs);
+            double mix = 1;
+            if (i >= out_at && i < back_at) mix = 1 - double(i - out_at + 1) / 480;
+            if (i >= back_at && i < in_at) mix = 0.7 + 0.3 * double(i - back_at + 1) / 480;
+            const double want = x(i) + mix * mix * (3 - 2 * mix) * (wet - x(i));
+            if (i >= out_at) worst = std::max(worst, std::abs(y.l[i] - want));
+        }
+        CAPTURE(static_cast<int>(c.field));
+        CHECK(dbfs(worst) < -120);
+    }
 }
 
 TEST_CASE("Mid-side: a side-only cut leaves a mono signal untouched") {

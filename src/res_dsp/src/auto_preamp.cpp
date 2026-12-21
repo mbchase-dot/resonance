@@ -15,6 +15,14 @@ bool finite(const FilterSpec& f) noexcept {
     return std::isfinite(f.freq_hz) && std::isfinite(f.gain_db) && std::isfinite(f.q);
 }
 
+// The EQ holds values outside its range at the limits, and design() may not be stable beyond them.
+FilterSpec as_the_eq_runs_it(FilterSpec f) noexcept {
+    f.freq_hz = std::clamp(f.freq_hz, kMinFreqHz, kMaxFreqHz);
+    f.gain_db = std::clamp(f.gain_db, -kMaxGainDb, kMaxGainDb);
+    f.q = std::clamp(f.q, kMinQ, kMaxQ);
+    return f;
+}
+
 // |c0 + c1 z^-1 + c2 z^-2|^2 on the unit circle.
 double power(double c0, double c1, double c2, std::complex<double> z1) noexcept {
     return std::norm(c0 + z1 * (c1 + z1 * c2));
@@ -74,7 +82,7 @@ double max_boost_db(std::span<const FilterSpec> filters, double sample_rate) {
     std::vector<BiquadCoeffs> sections;
     for (const auto& f : filters) {
         if (!finite(f)) continue;
-        const SectionSet s = design(f, sample_rate);
+        const SectionSet s = design(as_the_eq_runs_it(f), sample_rate);
         sections.insert(sections.end(), s.sections.begin(), s.sections.begin() + s.count);
     }
     if (sections.empty()) return 0.0;

@@ -74,6 +74,8 @@ TEST_CASE("Auto pre-amp: combined curves match a brute-force search of the exact
         {{FilterType::LowShelf, 100, 6, 3, 12}, peak(60, 4, 2)},                      // steep shelf overshoots its gain
         {{FilterType::LowPass, 5000, 0, 8, 12}, {FilterType::HighPass, 4000, 0, 8, 12}}, // resonant corners
         {{FilterType::LowShelf, 100, 8, 0.7, 12}, {FilterType::HighShelf, 100, 8, 0.7, 12}, peak(100, -8, 0.7)},
+        // Two humps of nearly the same height: the highest point first looked at is on the lower one.
+        {peak(741, 6, 3), peak(1023, 6, 3), peak(4470, 5.476, 3), peak(5632, 5.476, 3)},
     };
     for (std::size_t i = 0; i < curves.size(); ++i) {
         CAPTURE(i);
@@ -101,6 +103,41 @@ TEST_CASE("Auto pre-amp: an override wins, and bad values never get through") {
     CHECK(auto_preamp_db(bad, 48000) == doctest::Approx(-6.0).epsilon(1e-6));
     CHECK(max_boost_db(f, nan) == 0.0);
     CHECK(max_boost_db(f, 0.0) == 0.0);
+}
+
+TEST_CASE("L2: auto pre-amp is finite and covers the curve for every shelf the EQ accepts") {
+    const double fs = 48000;
+    for (const auto type : {FilterType::LowShelf, FilterType::HighShelf}) {
+        for (double hz : {10.0, 1000.0, 24000.0}) {
+            for (double gain : {-30.0, -12.0, -3.0, 0.5, 6.0, 12.0, 18.0, 30.0}) {
+                for (double q : {0.025, 1.0, 2.8, 5.1, 10.0, 40.0}) {
+                    const std::vector<FilterSpec> f{{type, hz, gain, q, 12}};
+                    const double db = auto_preamp_db(f, fs);
+                    CAPTURE(static_cast<int>(type));
+                    CAPTURE(hz);
+                    CAPTURE(gain);
+                    CAPTURE(q);
+                    REQUIRE(std::isfinite(db));
+                    CHECK(db <= 0.0);
+                    // Nothing on a dense grid around the corner sticks out over it.
+                    const SectionSet s = design(f[0], fs);
+                    double over = -1e9;
+                    for (int i = -3000; i <= 3000; ++i) over = std::max(over, magnitude_db(s, std::min(hz * std::exp2(i / 1000.0), 0.5 * fs), fs) + db);
+                    CHECK(over < 0.001);
+                }
+            }
+        }
+    }
+    // Far outside the range: the same as at the EQ's limits.
+    for (const auto type : {FilterType::Peak, FilterType::LowShelf, FilterType::HighShelf, FilterType::LowPass}) {
+        for (double big : {1e6, 1e300}) {
+            const double got = max_boost_db(std::vector<FilterSpec>{{type, 1000, big, big, 12}, {type, big, big, -big, 12}, {type, -big, -big, big, 12}}, fs);
+            const double want = max_boost_db(std::vector<FilterSpec>{{type, 1000, 30, 40, 12}, {type, 24000, 30, 0.025, 12}, {type, 10, -30, 40, 12}}, fs);
+            CAPTURE(static_cast<int>(type));
+            CHECK(std::isfinite(got));
+            CHECK(got == want);
+        }
+    }
 }
 
 TEST_CASE("Auto pre-amp: a full-scale tone at the loudest frequency comes out at full scale, not over") {
