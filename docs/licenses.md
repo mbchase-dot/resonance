@@ -16,7 +16,7 @@ Status key: **In use** (built into a shipped binary), **Dev only** (tests, bench
 | Windows SDK headers/libs | current | all Windows code | In use | Microsoft SDK license | None beyond normal use | |
 | libsamplerate | 0.2.x | tools/bench (S4 shootout) | Dev only | BSD-2-Clause | None (not shipped) | Our own resampler won S4, so not needed in the product. |
 | speexdsp | 1.2.x | tools/bench (S4 shootout) | Dev only | BSD-3-Clause | None (not shipped) | |
-| TOML parser (toml++) | n/a | res_config (UI-2, M2) | Candidate | MIT (verify) | Notice text | Alternative: our own minimal INI-style parser for Equalizer APO files, which needs no dependency. |
+| toml++ | v3.4.0 | res_config profile files (UI-2) | In use | MIT (checked: LICENSE in the repo) | Keep copyright + license text in NOTICE | Header-only; fetched by CMake. The Equalizer APO parser is our own and needs no dependency. |
 | FFT (pffft or KissFFT) | n/a | convolver, analysis (M4) | Candidate | pffft: FFTPACK-style BSD-like; KissFFT: BSD-3-Clause (verify both) | Notice text | Pick in an M4 spike on speed. |
 | SOFA loader (libmysofa) | n/a | HRTF loading (M4) | Candidate | BSD-3-Clause (verify) | Notice text | |
 

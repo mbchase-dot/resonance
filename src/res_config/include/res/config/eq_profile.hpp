@@ -63,6 +63,10 @@ ImportResult import_equalizer_apo(std::string_view text);
 // Writes Equalizer APO config text that Equalizer APO and import_equalizer_apo both read.
 std::string export_equalizer_apo(const EqProfile& profile);
 
+// Looks up an Equalizer APO filter name (any case). On success sets type and the
+// canonical spelling (e.g. "lsc" -> "LSC").
+bool filter_type_from_token(std::string_view token, dsp::FilterType& type, std::string& canonical);
+
 // Engine filter for one band at a sample rate, matching Equalizer APO's response.
 dsp::FilterSpec to_filter_spec(const EqBand& band, double sample_rate) noexcept;
 

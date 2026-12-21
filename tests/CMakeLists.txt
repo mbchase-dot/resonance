@@ -24,6 +24,7 @@ add_executable(res_tests
   test_eq_import.cpp
   test_rack.cpp
   test_harness.cpp
+  test_profile.cpp
   harness.cpp
   rt_guard.cpp
 )

@@ -89,12 +89,10 @@ std::optional<EqBand> parse_filter(std::string params, std::string& why) {
     if (state != "on" && state != "off") { why = "expected ON or OFF"; return std::nullopt; }
     b.enabled = state == "on";
     const std::string token = word();
-    const TypeInfo* info = nullptr;
-    for (const auto& t : kTypes)
-        if (lower(t.token) == lower(token)) info = &t;
-    if (!info) { why = "filter type '" + token + "' is not supported"; return std::nullopt; }
-    b.type = info->type;
-    b.type_token = info->token;
+    if (!filter_type_from_token(token, b.type, b.type_token)) {
+        why = "filter type '" + token + "' is not supported";
+        return std::nullopt;
+    }
     const std::string rest(p.substr(pos));
 
     const auto fc = find_number(rest, re_freq());
@@ -137,6 +135,18 @@ std::string channel_name(ChannelTarget c) {
 }
 
 } // namespace
+
+bool filter_type_from_token(std::string_view token, FilterType& type, std::string& canonical) {
+    const std::string t = lower(token);
+    for (const auto& info : kTypes) {
+        if (lower(info.token) == t) {
+            type = info.type;
+            canonical = info.token;
+            return true;
+        }
+    }
+    return false;
+}
 
 bool EqProfile::uses_channels() const noexcept {
     return std::any_of(bands.begin(), bands.end(), [](const EqBand& b) { return b.channel != ChannelTarget::All; });
