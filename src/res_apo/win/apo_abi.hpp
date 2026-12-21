@@ -25,9 +25,10 @@ enum ApoFlag : UINT32 {
     kApoFlagDefault = 0x0E,
 };
 
-constexpr HRESULT kApoErrFormatNotSupported = static_cast<HRESULT>(0x887D0003L);
-constexpr HRESULT kApoErrAlreadyLocked = static_cast<HRESULT>(0x887D0005L);
-constexpr HRESULT kApoErrNotLocked = static_cast<HRESULT>(0x887D0006L);
+// Values from audioenginebaseapo.idl.
+constexpr HRESULT kApoErrFormatNotSupported = static_cast<HRESULT>(0x887D0003L); // APOERR_FORMAT_NOT_SUPPORTED
+constexpr HRESULT kApoErrAlreadyLocked = static_cast<HRESULT>(0x887D000AL);      // APOERR_APO_LOCKED
+constexpr HRESULT kApoErrNotLocked = static_cast<HRESULT>(0x887D0006L);          // APOERR_ALREADY_UNLOCKED
 
 // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, defined here to avoid initguid ordering issues.
 inline constexpr GUID kSubtypeIeeeFloat = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};

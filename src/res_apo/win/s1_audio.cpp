@@ -1,7 +1,5 @@
 #include "s1_audio.hpp"
 
-#include "s1_env.hpp"
-
 #include <initguid.h> // define the PKEY constants in this file
 #include <mmdeviceapi.h>
 #include <propkeydef.h>
@@ -11,12 +9,18 @@
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <utility>
 
 namespace res::s1 {
 namespace {
 
 constexpr double kAmplitude = 0.25; // -12.04 dBFS peak
 constexpr double kPi = 3.14159265358979323846;
+
+// Normally these take milliseconds; the first stream after a service restart can take seconds.
+constexpr DWORD kListLimitMs = 15000;
+constexpr DWORD kStartLimitMs = 30000;
+constexpr DWORD kStopLimitMs = 10000;
 
 struct ComScope {
     HRESULT hr;
@@ -69,6 +73,33 @@ struct Format {
     }
 };
 
+void read_endpoints(Flow flow, std::vector<Endpoint>& out) {
+    ComScope com;
+    Com<IMMDeviceEnumerator> en;
+    if (!device_enumerator(en)) return;
+    const EDataFlow direction = flow == Flow::render ? eRender : eCapture;
+    std::wstring default_id;
+    Com<IMMDevice> def;
+    if (SUCCEEDED(en->GetDefaultAudioEndpoint(direction, eConsole, def.put()))) default_id = device_id(def.p);
+    Com<IMMDeviceCollection> all;
+    if (FAILED(en->EnumAudioEndpoints(direction, DEVICE_STATE_ACTIVE, all.put()))) return;
+    UINT n = 0;
+    all->GetCount(&n);
+    for (UINT i = 0; i < n; ++i) {
+        Com<IMMDevice> d;
+        if (FAILED(all->Item(i, d.put()))) continue;
+        Endpoint e;
+        e.id = device_id(d.p);
+        e.is_default = e.id == default_id;
+        Com<IPropertyStore> ps;
+        if (SUCCEEDED(d->OpenPropertyStore(STGM_READ, ps.put()))) {
+            e.name = string_property(ps.p, PKEY_Device_FriendlyName);
+            e.description = string_property(ps.p, PKEY_Device_DeviceDesc);
+        }
+        out.push_back(e);
+    }
+}
+
 } // namespace
 
 std::wstring Endpoint::guid() const {
@@ -85,38 +116,20 @@ const wchar_t* stream_name(StreamKind k) {
     return L"normal";
 }
 
-std::vector<Endpoint> list_endpoints(Flow flow) {
-    std::vector<Endpoint> out;
-    ComScope com;
-    Com<IMMDeviceEnumerator> en;
-    if (!device_enumerator(en)) return out;
-    const EDataFlow direction = flow == Flow::render ? eRender : eCapture;
-    std::wstring default_id;
-    Com<IMMDevice> def;
-    if (SUCCEEDED(en->GetDefaultAudioEndpoint(direction, eConsole, def.put()))) default_id = device_id(def.p);
-    Com<IMMDeviceCollection> all;
-    if (FAILED(en->EnumAudioEndpoints(direction, DEVICE_STATE_ACTIVE, all.put()))) return out;
-    UINT n = 0;
-    all->GetCount(&n);
-    for (UINT i = 0; i < n; ++i) {
-        Com<IMMDevice> d;
-        if (FAILED(all->Item(i, d.put()))) continue;
-        Endpoint e;
-        e.id = device_id(d.p);
-        e.is_default = e.id == default_id;
-        Com<IPropertyStore> ps;
-        if (SUCCEEDED(d->OpenPropertyStore(STGM_READ, ps.put()))) {
-            e.name = string_property(ps.p, PKEY_Device_FriendlyName);
-            e.description = string_property(ps.p, PKEY_Device_DeviceDesc);
-        }
-        out.push_back(e);
+bool list_endpoints(Flow flow, std::vector<Endpoint>& out) {
+    const auto found = std::make_shared<std::vector<Endpoint>>();
+    out.clear();
+    if (!run_limited(kListLimitMs, [flow, found] { read_endpoints(flow, *found); })) {
+        say(L"  Windows did not list the audio devices within %lu s", kListLimitMs / 1000);
+        return false;
     }
-    return out;
+    out = std::move(*found);
+    return true;
 }
 
 bool find_endpoint(Flow flow, const std::wstring& selector, Endpoint& out) {
-    const auto all = list_endpoints(flow);
-    std::vector<Endpoint> hits;
+    std::vector<Endpoint> all, hits;
+    if (!list_endpoints(flow, all)) return false;
     for (const auto& e : all)
         if (_wcsicmp(e.id.c_str(), selector.c_str()) == 0 || _wcsicmp(e.name.c_str(), selector.c_str()) == 0 ||
             _wcsicmp(e.description.c_str(), selector.c_str()) == 0)
@@ -135,15 +148,22 @@ Tone::~Tone() { stop(); }
 
 bool Tone::start(const Endpoint& render, const Endpoint& capture, StreamKind kind) {
     stop();
-    stop_ = false;
-    played_ = 0;
-    recorded_ = 0;
-    blocks_off_ = 0;
-    level_db_ = 0;
+    s_ = std::make_shared<Stream>();
+    s_->state = State::starting;
     error_.clear();
-    state_ = State::starting;
-    thread_ = std::thread(&Tone::run, this, render.id, capture.id, kind);
-    while (state_.load() == State::starting) Sleep(5);
+    hung_ = false;
+    worker_.start([s = s_, r = render.id, c = capture.id, kind] {
+        run(*s, r, c, kind);
+        s->state = State::stopped;
+    });
+    const ULONGLONG begin = GetTickCount64();
+    while (s_->state.load() == State::starting) {
+        if (GetTickCount64() - begin > kStartLimitMs) {
+            give_up(kStartLimitMs);
+            return false;
+        }
+        Sleep(5);
+    }
     if (running()) return true;
     stop();
     return false;
@@ -154,7 +174,7 @@ bool Tone::play_and_measure(const std::atomic<bool>* cancel) {
     const ULONGLONG begin = GetTickCount64();
     while (running() && !(cancel && cancel->load())) {
         const ULONGLONG elapsed = GetTickCount64() - begin;
-        if (elapsed > 8000 || (elapsed > 3000 && recorded_ >= 2 * second_)) break;
+        if (elapsed > 8000 || (elapsed > 3000 && s_->recorded >= 2 * s_->second)) break;
         Sleep(20);
     }
     stop();
@@ -162,15 +182,21 @@ bool Tone::play_and_measure(const std::atomic<bool>* cancel) {
 }
 
 void Tone::stop() {
-    stop_ = true;
-    if (thread_.joinable()) thread_.join();
+    if (!worker_.active()) return;
+    s_->stop = true;
+    if (worker_.wait(kStopLimitMs)) error_ = s_->error;
+    else give_up(kStopLimitMs);
 }
 
-void Tone::run(std::wstring render_id, std::wstring capture_id, StreamKind kind) {
-    struct AtExit {
-        std::atomic<State>& s;
-        ~AtExit() { s = State::stopped; }
-    } at_exit{state_};
+void Tone::give_up(DWORD limit_ms) {
+    s_->stop = true; // in case the call does return later
+    error_ = std::wstring(s_->doing.load()) + L" did not return within " + std::to_wstring(limit_ms / 1000) + L" s: the audio service or the driver hangs";
+    hung_ = true;
+    worker_.give_up();
+    s_ = std::make_shared<Stream>();
+}
+
+void Tone::run(Stream& s, const std::wstring& render_id, const std::wstring& capture_id, StreamKind kind) {
     ComScope com;
     Com<IMMDeviceEnumerator> en;
     Com<IMMDevice> rdev, cdev;
@@ -180,83 +206,88 @@ void Tone::run(std::wstring render_id, std::wstring capture_id, StreamKind kind)
     Com<IAudioCaptureClient> capture;
     Format rf, cf;
     HRESULT hr = S_OK;
-    auto ok = [&](const wchar_t* what, HRESULT r) {
-        hr = r;
-        if (FAILED(r)) error_ = hresult_text(what, r);
-        return SUCCEEDED(r);
+    // Runs one call, under a name that stop() can report if it never returns.
+    auto ok = [&](const wchar_t* what, auto&& call) {
+        s.doing = what;
+        hr = call();
+        if (FAILED(hr)) s.error = hresult_text(what, hr);
+        return SUCCEEDED(hr);
     };
     constexpr REFERENCE_TIME kBuffer = 2000000; // 200 ms
     UINT32 buffer_frames = 0;
+    s.doing = L"CoCreateInstance(MMDeviceEnumerator)";
     if (!device_enumerator(en)) {
-        error_ = L"no device enumerator";
+        s.error = L"no device enumerator";
         return;
     }
-    if (!ok(L"GetDevice(output)", en->GetDevice(render_id.c_str(), rdev.put())) ||
-        !ok(L"GetDevice(input)", en->GetDevice(capture_id.c_str(), cdev.put())) ||
-        !ok(L"Activate(output)", rdev->Activate(__uuidof(IAudioClient2), CLSCTX_ALL, nullptr, out.put_void())) ||
-        !ok(L"Activate(input)", cdev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, in.put_void())))
+    if (!ok(L"GetDevice(output)", [&] { return en->GetDevice(render_id.c_str(), rdev.put()); }) ||
+        !ok(L"GetDevice(input)", [&] { return en->GetDevice(capture_id.c_str(), cdev.put()); }) ||
+        !ok(L"Activate(output)", [&] { return rdev->Activate(__uuidof(IAudioClient2), CLSCTX_ALL, nullptr, out.put_void()); }) ||
+        !ok(L"Activate(input)", [&] { return cdev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, in.put_void()); }))
         return;
     if (kind != StreamKind::normal) {
         AudioClientProperties props{};
         props.cbSize = sizeof props;
         props.eCategory = kind == StreamKind::communications ? AudioCategory_Communications : AudioCategory_Other;
         props.Options = kind == StreamKind::raw ? AUDCLNT_STREAMOPTIONS_RAW : AUDCLNT_STREAMOPTIONS_NONE;
-        if (!ok(L"SetClientProperties", out->SetClientProperties(&props))) return;
+        if (!ok(L"SetClientProperties", [&] { return out->SetClientProperties(&props); })) return;
     }
-    if (!ok(L"GetMixFormat(output)", out->GetMixFormat(&rf.f)) || !ok(L"GetMixFormat(input)", in->GetMixFormat(&cf.f))) return;
+    if (!ok(L"GetMixFormat(output)", [&] { return out->GetMixFormat(&rf.f); }) || !ok(L"GetMixFormat(input)", [&] { return in->GetMixFormat(&cf.f); })) return;
     if (!rf.is_float() || !cf.is_float()) {
-        error_ = L"a mix format is not 32-bit float; this test does not support that";
+        s.error = L"a mix format is not 32-bit float; this test does not support that";
         return;
     }
-    if (!ok(L"Initialize(output)", out->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, kBuffer, 0, rf.f, nullptr)) ||
-        !ok(L"Initialize(input)", in->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, kBuffer, 0, cf.f, nullptr)) ||
-        !ok(L"GetService(output)", out->GetService(__uuidof(IAudioRenderClient), render.put_void())) ||
-        !ok(L"GetService(input)", in->GetService(__uuidof(IAudioCaptureClient), capture.put_void())) ||
-        !ok(L"GetBufferSize", out->GetBufferSize(&buffer_frames)) || !ok(L"Start(input)", in->Start()))
+    if (!ok(L"Initialize(output)", [&] { return out->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, kBuffer, 0, rf.f, nullptr); }) ||
+        !ok(L"Initialize(input)", [&] { return in->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, kBuffer, 0, cf.f, nullptr); }) ||
+        !ok(L"GetService(output)", [&] { return out->GetService(__uuidof(IAudioRenderClient), render.put_void()); }) ||
+        !ok(L"GetService(input)", [&] { return in->GetService(__uuidof(IAudioCaptureClient), capture.put_void()); }) ||
+        !ok(L"GetBufferSize", [&] { return out->GetBufferSize(&buffer_frames); }) || !ok(L"Start(input)", [&] { return in->Start(); }))
         return;
 
     const double step = 2 * kPi * 1000.0 / rf.f->nSamplesPerSec;
     const UINT32 out_ch = rf.f->nChannels, in_ch = cf.f->nChannels;
     std::vector<float> last_second(cf.f->nSamplesPerSec, 0.0f);
-    second_ = cf.f->nSamplesPerSec;
+    s.second = cf.f->nSamplesPerSec;
     unsigned long long t = 0;
     auto fill = [&]() {
         UINT32 pad = 0;
         BYTE* p = nullptr;
-        if (!ok(L"GetCurrentPadding", out->GetCurrentPadding(&pad))) return false;
+        if (!ok(L"GetCurrentPadding", [&] { return out->GetCurrentPadding(&pad); })) return false;
         const UINT32 room = buffer_frames - pad;
         if (room == 0) return true;
-        if (!ok(L"GetBuffer(output)", render->GetBuffer(room, &p))) return false;
+        if (!ok(L"GetBuffer(output)", [&] { return render->GetBuffer(room, &p); })) return false;
         auto* samples = reinterpret_cast<float*>(p);
         for (UINT32 i = 0; i < room; ++i, ++t) {
-            const auto s = static_cast<float>(kAmplitude * std::sin(step * static_cast<double>(t % rf.f->nSamplesPerSec)));
-            for (UINT32 c = 0; c < out_ch; ++c) samples[i * out_ch + c] = s;
+            const auto value = static_cast<float>(kAmplitude * std::sin(step * static_cast<double>(t % rf.f->nSamplesPerSec)));
+            for (UINT32 c = 0; c < out_ch; ++c) samples[i * out_ch + c] = value;
         }
-        played_ = t;
-        return ok(L"ReleaseBuffer(output)", render->ReleaseBuffer(room, 0));
+        s.played = t;
+        return ok(L"ReleaseBuffer(output)", [&] { return render->ReleaseBuffer(room, 0); });
     };
-    if (!fill() || !ok(L"Start(output)", out->Start())) return;
-    state_ = State::running;
-    while (!stop_.load()) {
+    if (!fill() || !ok(L"Start(output)", [&] { return out->Start(); })) return;
+    s.state = State::running;
+    while (!s.stop.load()) {
         if (!fill()) break;
         UINT32 packet = 0;
-        while (ok(L"GetNextPacketSize", capture->GetNextPacketSize(&packet)) && packet) {
+        while (ok(L"GetNextPacketSize", [&] { return capture->GetNextPacketSize(&packet); }) && packet) {
             BYTE* d = nullptr;
             UINT32 frames = 0;
             DWORD flags = 0;
-            if (!ok(L"GetBuffer(input)", capture->GetBuffer(&d, &frames, &flags, nullptr, nullptr))) break;
+            if (!ok(L"GetBuffer(input)", [&] { return capture->GetBuffer(&d, &frames, &flags, nullptr, nullptr); })) break;
             const auto* samples = reinterpret_cast<const float*>(d);
             for (UINT32 i = 0; i < frames; ++i)
-                last_second[recorded_++ % last_second.size()] = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 0.0f : samples[i * in_ch];
-            capture->ReleaseBuffer(frames);
+                last_second[s.recorded++ % last_second.size()] = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 0.0f : samples[i * in_ch];
+            if (!ok(L"ReleaseBuffer(input)", [&] { return capture->ReleaseBuffer(frames); })) break;
         }
         if (FAILED(hr)) break;
         Sleep(5);
     }
+    s.doing = L"Stop(output)";
     out->Stop();
+    s.doing = L"Stop(input)";
     in->Stop();
-    if (recorded_ < last_second.size() || last_second.size() < 100) {
-        if (error_.empty()) error_ = L"less than one second was recorded";
+    if (s.recorded < last_second.size() || last_second.size() < 100) {
+        if (s.error.empty()) s.error = L"less than one second was recorded";
         return;
     }
     // Median level of 10 ms blocks (10 periods each), so a few dropouts in a busy VM do not
@@ -270,9 +301,9 @@ void Tone::run(std::wstring render_id, std::wstring capture_id, StreamKind kind)
     }
     std::vector<double> sorted = levels;
     std::sort(sorted.begin(), sorted.end());
-    level_db_ = sorted[sorted.size() / 2];
+    s.level_db = sorted[sorted.size() / 2];
     for (const double l : levels)
-        if (std::fabs(l - level_db_) > 1) ++blocks_off_;
+        if (std::fabs(l - s.level_db) > 1) ++s.blocks_off;
 }
 
 } // namespace res::s1

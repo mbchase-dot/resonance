@@ -74,6 +74,12 @@ int try_read_write(const UserReadOptions& o) {
         return kUnexpectedError;
     }
     say(L"written by process %lu: %u ch, %u Hz, locks %u", s->pid, s->channels, s->sample_rate, s->lock_count);
+    // Any administrator's program could make a section with this name (s1tool hostapo does).
+    const std::wstring writer = process_program(s->pid);
+    const bool from_engine = is_audio_engine(writer);
+    say(L"RESULT writer: %ls (%ls)", from_engine ? L"the Windows audio engine" : L"NOT audiodg.exe, so this read proves nothing",
+        writer.empty() ? L"no such process" : writer.c_str());
+    if (!from_engine) result |= kWrongWriter;
 
     const Counters first = read_counters(*s, L"read 1");
     Sleep(500);
@@ -109,7 +115,7 @@ int try_read_write(const UserReadOptions& o) {
 } // namespace
 
 int user_read(const UserReadOptions& o) {
-    if (!o.out_file.empty() && !say_also_to(o.out_file)) say(L"cannot write %ls: Win32 error %ls", o.out_file.c_str(), win32_text(GetLastError()).c_str());
+    if (!o.out_file.empty() && !log_to(o.out_file, false)) say(L"cannot write %ls: Win32 error %ls", o.out_file.c_str(), win32_text(GetLastError()).c_str());
     say(L"process %lu, %ls", GetCurrentProcessId(), o.expect_denied ? L"must NOT get write access" : L"must get read and write access");
     int result = 0;
     Handle token;

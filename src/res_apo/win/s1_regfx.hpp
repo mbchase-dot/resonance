@@ -48,13 +48,16 @@ LONG apply_changes(HKEY root, const std::wstring& path, const std::vector<RegCha
 // Human-readable list of differences, empty when equal.
 std::vector<std::wstring> diff_trees(const RegTree& before, const RegTree& after);
 
-// Backup file. save_backup flushes to disk; load_backup refuses a truncated or damaged file.
+// Backup file. save_backup never replaces a file and leaves either a complete one or none;
+// load_backup refuses a truncated or damaged file.
 struct Backup {
     std::wstring selector; // the device name given on the command line
     std::wstring endpoint_id;
     std::wstring key_path;
     RegTree tree;
+    bool operator==(const Backup&) const = default;
 };
+std::wstring backup_part(const std::wstring& file); // the name while it is being written
 bool save_backup(const std::wstring& file, const Backup& b);
 bool load_backup(const std::wstring& file, Backup& b);
 

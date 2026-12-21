@@ -112,9 +112,7 @@ void add_neighbours(IDeviceTopology* topology, std::vector<std::wstring>& ids) {
     }
 }
 
-} // namespace
-
-void probe_driver(const Endpoint& render) {
+void probe(const Endpoint& render) {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     {
         Com<IMMDeviceEnumerator> en;
@@ -147,6 +145,12 @@ void probe_driver(const Endpoint& render) {
         }
     }
     if (SUCCEEDED(com)) CoUninitialize();
+}
+
+} // namespace
+
+void probe_driver(const Endpoint& render) {
+    if (!run_limited(20000, [render] { probe(render); })) say(L"  the driver did not answer within 20 s; the rest of this section is missing");
 }
 
 } // namespace res::s1

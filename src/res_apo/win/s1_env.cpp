@@ -6,15 +6,61 @@
 #include <cpuid.h>
 #endif
 
+#include <tlhelp32.h>
+
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <exception>
+#include <thread>
+#include <utility>
 
 namespace res::s1 {
 namespace {
 
 HANDLE g_log = INVALID_HANDLE_VALUE;
+bool g_only_log = false;
+std::wstring g_result_file;
+std::vector<std::pair<Finding, std::wstring>> g_findings;
+
+std::atomic<int> g_abandoned{0};
+thread_local std::shared_ptr<std::atomic<bool>> t_dropped; // set on Worker threads
+
+const wchar_t kLockName[] = L"Global\\ResonanceS1Tool";
+
+void write_line(HANDLE h, const wchar_t* line) {
+    char utf8[6200];
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof utf8 - 2, nullptr, nullptr);
+    if (bytes < 1 || !h || h == INVALID_HANDLE_VALUE) return;
+    std::memcpy(utf8 + bytes - 1, "\r\n", 2);
+    DWORD done = 0;
+    WriteFile(h, utf8, static_cast<DWORD>(bytes + 1), &done, nullptr);
+}
+
+const wchar_t* finding_name(Finding k) {
+    switch (k) {
+    case Finding::failed: return L"FAIL";
+    case Finding::untested: return L"NOT TESTED";
+    case Finding::stopped: return L"STOPPED";
+    case Finding::refused: break;
+    }
+    return L"REFUSED";
+}
+
+struct Security {
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
+    explicit Security(const wchar_t* sddl) {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr);
+    }
+    Security(const Security&) = delete;
+    Security& operator=(const Security&) = delete;
+    ~Security() {
+        if (sa.lpSecurityDescriptor) LocalFree(sa.lpSecurityDescriptor);
+    }
+    bool ok() const { return sa.lpSecurityDescriptor != nullptr; } // never fall back to default rights
+};
 
 void cpuid(unsigned leaf, unsigned (&r)[4]) {
 #if defined(_MSC_VER)
@@ -70,24 +116,128 @@ bool stripped_token(HANDLE& out) {
 } // namespace
 
 void say(const wchar_t* fmt, ...) {
+    if (t_dropped && t_dropped->load()) return;
     wchar_t line[2048];
     va_list ap;
     va_start(ap, fmt);
     const int n = std::vswprintf(line, 2046, fmt, ap);
     va_end(ap);
     if (n < 0) line[2046] = L'\0'; // cut, not lost
-    char utf8[6200];
-    const int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof utf8 - 2, nullptr, nullptr);
-    if (bytes < 1) return;
-    std::memcpy(utf8 + bytes - 1, "\r\n", 2);
-    DWORD done = 0;
-    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), utf8, static_cast<DWORD>(bytes + 1), &done, nullptr);
-    if (g_log != INVALID_HANDLE_VALUE) WriteFile(g_log, utf8, static_cast<DWORD>(bytes + 1), &done, nullptr);
+    if (!g_only_log) write_line(GetStdHandle(STD_OUTPUT_HANDLE), line);
+    write_line(g_log, line);
 }
 
-bool say_also_to(const std::wstring& file) {
+bool log_to(const std::wstring& file, bool only) {
     g_log = CreateFileW(file.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    g_only_log = only && g_log != INVALID_HANDLE_VALUE;
     return g_log != INVALID_HANDLE_VALUE;
+}
+
+void finding(Finding kind, const std::wstring& what) {
+    say(L"  %ls: %ls", finding_name(kind), what.c_str());
+    g_findings.emplace_back(kind, what);
+}
+
+void result_to(const std::wstring& file) { g_result_file = file; }
+
+void print_result(const wchar_t* command, const std::wstring& code_text, const std::wstring& next_step) {
+    std::vector<std::pair<std::wstring, bool>> lines; // text, alarm
+    size_t count[4] = {};
+    for (const auto& f : g_findings) ++count[static_cast<size_t>(f.first)];
+    const size_t failed = count[static_cast<size_t>(Finding::failed)], untested = count[static_cast<size_t>(Finding::untested)];
+    const std::wstring bar(78, L'#');
+    lines.emplace_back(bar, false);
+    lines.emplace_back(std::wstring(L"##  RESULT of ") + command, false);
+    if (failed) lines.emplace_back(L"##  >>>>>  " + std::to_wstring(failed) + L" FAILED  <<<<<", true);
+    if (untested) lines.emplace_back(L"##  " + std::to_wstring(untested) + L" NOT TESTED", true);
+    if (g_findings.empty()) lines.emplace_back(L"##  No check failed, none was left out.", false);
+    for (const Finding kind : {Finding::refused, Finding::stopped, Finding::failed, Finding::untested})
+        for (const auto& f : g_findings)
+            if (f.first == kind) lines.emplace_back(std::wstring(L"##  ") + finding_name(kind) + L": " + f.second, kind == Finding::failed);
+    lines.emplace_back(L"##  " + code_text, false);
+    if (!next_step.empty()) lines.emplace_back(L"##  NEXT STEP: " + next_step, true);
+    lines.emplace_back(bar, false);
+
+    Handle file;
+    if (!g_result_file.empty())
+        file.h = CreateFileW(g_result_file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE screen = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO info{};
+    const bool colour = GetConsoleScreenBufferInfo(screen, &info) != 0;
+    for (const auto& [text, alarm] : lines) {
+        if (colour && alarm) SetConsoleTextAttribute(screen, BACKGROUND_RED | FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
+        write_line(screen, text.c_str());
+        if (colour && alarm) SetConsoleTextAttribute(screen, info.wAttributes);
+        write_line(g_log, text.c_str());
+        write_line(file.h, text.c_str());
+    }
+}
+
+Worker::~Worker() {
+    if (active() && !wait(0)) give_up();
+}
+
+void Worker::start(std::function<void()> work) {
+    auto done = std::make_shared<std::promise<void>>();
+    auto dropped = std::make_shared<std::atomic<bool>>(false);
+    finished_ = done->get_future();
+    dropped_ = dropped;
+    std::thread([done, dropped, job = std::move(work)] {
+        t_dropped = dropped;
+        try {
+            job();
+            done->set_value();
+        } catch (...) {
+            done->set_exception(std::current_exception());
+        }
+    }).detach();
+}
+
+bool Worker::wait(DWORD limit_ms) {
+    if (finished_.wait_for(std::chrono::milliseconds(limit_ms)) != std::future_status::ready) return false;
+    finished_.get();
+    return true;
+}
+
+void Worker::give_up() {
+    *dropped_ = true;
+    ++g_abandoned;
+    finished_ = {};
+}
+
+bool run_limited(DWORD limit_ms, std::function<void()> work) {
+    Worker w;
+    w.start(std::move(work));
+    if (w.wait(limit_ms)) return true;
+    w.give_up();
+    return false;
+}
+
+int abandoned_calls() { return g_abandoned.load(); }
+
+bool ToolLock::take() {
+    // Administrators only. If somebody else made an object with this name, this fails and the
+    // command refuses to run.
+    Security security(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    HANDLE h = security.ok() ? CreateMutexW(&security.sa, FALSE, kLockName) : nullptr;
+    if (!h) {
+        finding(Finding::refused, L"cannot create the lock " + std::wstring(kLockName) + L": Win32 error " + win32_text(GetLastError()));
+        return false;
+    }
+    const DWORD r = WaitForSingleObject(h, 2000);
+    if (r != WAIT_OBJECT_0 && r != WAIT_ABANDONED) {
+        CloseHandle(h);
+        finding(Finding::refused, L"another s1tool is still at work (run3 or cleanup). Wait for it to end. This command did nothing.");
+        return false;
+    }
+    mutex_ = h;
+    return true;
+}
+
+ToolLock::~ToolLock() {
+    if (!mutex_) return;
+    ReleaseMutex(mutex_);
+    CloseHandle(mutex_);
 }
 
 std::wstring win32_text(DWORD error) {
@@ -159,10 +309,81 @@ bool is_elevated() {
     return token_facts(token.h).admins_enabled;
 }
 
+bool guards(const wchar_t* what) {
+    std::wstring why;
+    const bool vm = is_test_vm(machine_facts(), why);
+    say(L"machine: %ls", why.c_str());
+    if (!vm) {
+        finding(Finding::refused, std::wstring(what) + L" only runs inside a test virtual machine: " + why);
+        return false;
+    }
+    if (!is_elevated()) {
+        finding(Finding::refused, std::wstring(what) + L" needs administrator rights");
+        return false;
+    }
+    return true;
+}
+
+std::wstring own_directory(std::wstring* exe) {
+    wchar_t path[MAX_PATH] = L"";
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (exe) *exe = path;
+    const std::wstring p = path;
+    return p.substr(0, p.rfind(L'\\'));
+}
+
 std::wstring system_program(const wchar_t* name) {
     wchar_t dir[MAX_PATH] = L"";
     GetSystemDirectoryW(dir, MAX_PATH);
     return std::wstring(L"\"") + dir + L"\\" + name + L"\"";
+}
+
+std::wstring process_program(DWORD pid) {
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    wchar_t path[MAX_PATH] = L"";
+    DWORD size = MAX_PATH;
+    if (process && QueryFullProcessImageNameW(process.h, 0, path, &size)) return path;
+    // audiodg.exe runs under another account, so an ordinary user gets only this far.
+    Handle all(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    PROCESSENTRY32W e{};
+    e.dwSize = sizeof e;
+    for (BOOL more = all && Process32FirstW(all.h, &e); more; more = Process32NextW(all.h, &e))
+        if (e.th32ProcessID == pid) return e.szExeFile;
+    return {};
+}
+
+bool is_audio_engine(const std::wstring& program) {
+    if (program.find(L'\\') == std::wstring::npos) return _wcsicmp(program.c_str(), L"audiodg.exe") == 0;
+    wchar_t dir[MAX_PATH] = L"";
+    GetSystemDirectoryW(dir, MAX_PATH);
+    return _wcsicmp(program.c_str(), (std::wstring(dir) + L"\\audiodg.exe").c_str()) == 0;
+}
+
+std::wstring file_sddl(const std::wstring& path) {
+    constexpr SECURITY_INFORMATION kWhat = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const DWORD r = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, kWhat, nullptr, nullptr, nullptr, nullptr, &sd);
+    if (r != ERROR_SUCCESS) return L"unreadable, Win32 error " + win32_text(r);
+    LPWSTR s = nullptr;
+    std::wstring out = L"?";
+    if (ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, kWhat, &s, nullptr)) {
+        out = s;
+        LocalFree(s);
+    }
+    LocalFree(sd);
+    return out;
+}
+
+bool create_folder(const std::wstring& path, const wchar_t* sddl) {
+    Security security(sddl);
+    return security.ok() && CreateDirectoryW(path.c_str(), &security.sa);
+}
+
+bool create_file(const std::wstring& path, const wchar_t* sddl) {
+    Security security(sddl);
+    if (!security.ok()) return false;
+    const Handle f(CreateFileW(path.c_str(), GENERIC_WRITE, 0, &security.sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    return static_cast<bool>(f);
 }
 
 DWORD run_and_wait(const std::wstring& command_line, DWORD timeout_ms) {

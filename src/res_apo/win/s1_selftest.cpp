@@ -3,8 +3,13 @@
 #include "apo_abi.hpp"
 #include "s1_env.hpp"
 #include "s1_regfx.hpp"
+#include "s1_run3.hpp"
+#include "s1_security.hpp"
 
+#include <atomic>
 #include <cmath>
+#include <memory>
+#include <string>
 #include <vector>
 
 namespace res::s1 {
@@ -107,6 +112,7 @@ void test_registry_round_trip() {
     check(save_backup(file, b) && load_backup(file, loaded) && loaded.tree == before && loaded.endpoint_id == b.endpoint_id &&
               loaded.key_path == path && loaded.selector == b.selector, L"the backup file reads back identical");
     check(!save_backup(file, b), L"an existing backup is never overwritten");
+    check(GetFileAttributesW(backup_part(file).c_str()) == INVALID_FILE_ATTRIBUTES, L"no half-written backup is left behind");
     HANDLE f = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     SetFilePointer(f, -6, nullptr, FILE_END);
     SetEndOfFile(f);
@@ -130,11 +136,55 @@ void test_registry_round_trip() {
     check(restore_tree(HKEY_CURRENT_USER, path, nothing) == ERROR_SUCCESS, L"restoring twice is harmless");
 }
 
+// Do the permissions let anyone but SYSTEM and administrators change something?
+bool others_may_write(const wchar_t* sddl) {
+    constexpr DWORD kWrite = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE |
+                             WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    PACL dacl = nullptr;
+    BOOL present = FALSE, defaulted = FALSE;
+    bool found = true; // unreadable or no DACL: everyone may
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr) &&
+        GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present && dacl) {
+        found = false;
+        for (DWORD i = 0; i < dacl->AceCount; ++i) {
+            void* p = nullptr;
+            if (!GetAce(dacl, i, &p)) return true;
+            auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(p);
+            const std::wstring who = sid_text(&ace->SidStart);
+            if (who != L"S-1-5-18" && who != L"S-1-5-32-544" && (ace->Mask & kWrite)) found = true;
+        }
+    }
+    if (sd) LocalFree(sd);
+    return found;
+}
+
+void test_work_folder_rights() {
+    check(!others_may_write(kWorkFolderAccess), L"only administrators may write in the work folder");
+    check(others_may_write(kUserLogAccess), L"users may write the one log file in it");
+}
+
+void test_time_limit() {
+    const int before = abandoned_calls();
+    const auto late = std::make_shared<std::atomic<bool>>(false);
+    const bool returned = run_limited(100, [late] {
+        Sleep(2000);
+        say(L"FAILED  this line must not appear");
+        *late = true;
+    });
+    check(!returned && !late->load() && abandoned_calls() == before + 1, L"a call that does not return in time is given up on");
+    for (int i = 0; i < 200 && !late->load(); ++i) Sleep(50);
+    check(late->load(), L"it goes on by itself and what it says is dropped");
+    check(run_limited(5000, [] {}), L"a call that returns in time is not");
+}
+
 } // namespace
 
 int selftest() {
     g_failed = 0;
     test_vm_rule();
+    test_work_folder_rights();
+    test_time_limit();
     test_registry_round_trip();
     say(L"%d failed", g_failed);
     return g_failed;
@@ -169,6 +219,7 @@ int host_apo(const std::wstring& dll, unsigned seconds) {
     apo::ApoConnectionDescriptor d{0, reinterpret_cast<UINT_PTR>(block.data()), kFrames, &format, 0};
     apo::ApoConnectionDescriptor* pd = &d;
     const HRESULT locked = config->LockForProcess(1, &pd, 1, &pd);
+    const HRESULT locked_again = config->LockForProcess(1, &pd, 1, &pd);
     APO_CONNECTION_PROPERTY c{};
     c.pBuffer = reinterpret_cast<UINT_PTR>(block.data());
     c.u32ValidFrameCount = kFrames;
@@ -181,13 +232,18 @@ int host_apo(const std::wstring& dll, unsigned seconds) {
         for (const float s : block) worst = std::fmax(worst, std::fabs(s - 0.25f * 0.50118723f));
     }
     config->UnlockForProcess();
+    const HRESULT unlocked_again = config->UnlockForProcess();
     config->Release();
     rt->Release();
     const LONG outer_refs = outer.refs;
     const ULONG left = outer.inner->Release();
     say(L"LockForProcess 0x%08lX, largest gain error %g, references left: outer %ld (1 expected), inner %lu (0 expected)",
         static_cast<unsigned long>(locked), static_cast<double>(worst), outer_refs, left);
-    return locked == S_OK && worst < 1e-6f && outer_refs == 1 && left == 0 ? 0 : 1;
+    // The numbers are written out here, not taken from apo_abi.hpp: this checks them too.
+    const bool codes = locked_again == static_cast<HRESULT>(0x887D000AL) && unlocked_again == static_cast<HRESULT>(0x887D0006L);
+    say(L"second lock 0x%08lX (APOERR_APO_LOCKED 0x887D000A), second unlock 0x%08lX (APOERR_ALREADY_UNLOCKED 0x887D0006)",
+        static_cast<unsigned long>(locked_again), static_cast<unsigned long>(unlocked_again));
+    return codes && locked == S_OK && worst < 1e-6f && outer_refs == 1 && left == 0 ? 0 : 1;
 }
 
 } // namespace res::s1

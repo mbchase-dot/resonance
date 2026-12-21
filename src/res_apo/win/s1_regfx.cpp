@@ -247,6 +247,8 @@ std::vector<std::wstring> diff_trees(const RegTree& before, const RegTree& after
     return out;
 }
 
+std::wstring backup_part(const std::wstring& file) { return file + L".part"; }
+
 bool save_backup(const std::wstring& file, const Backup& b) {
     std::ostringstream os;
     os << "resonance-s1-backup 2\n"
@@ -260,13 +262,17 @@ bool save_backup(const std::wstring& file, const Backup& b) {
     }
     os << "end\n";
     const std::string text = os.str();
-    // CREATE_NEW: never overwrite an earlier backup, it may hold the only true original.
-    HANDLE f = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // Written under another name first: a file called `file` is always a complete one, also
+    // after a crash or a full disk.
+    const std::wstring part = backup_part(file);
+    HANDLE f = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
-    const bool ok = WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size() &&
-                    FlushFileBuffers(f);
+    bool ok = WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size() && FlushFileBuffers(f);
     CloseHandle(f);
+    // Fails if `file` exists: never overwrite an earlier backup, it may hold the only true original.
+    ok = ok && MoveFileExW(part.c_str(), file.c_str(), MOVEFILE_WRITE_THROUGH);
+    if (!ok) DeleteFileW(part.c_str());
     return ok;
 }
 
