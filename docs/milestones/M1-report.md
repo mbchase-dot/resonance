@@ -1,6 +1,6 @@
 # M1 milestone report: foundation, device layer, first DSP
 
-From: CEO. To: Mason. Date: 2026-12-21. **Asks for: sign-off on M1, and OK to run spike S1 in the VM.**
+From: CEO. To: Mason. Date: 2026-12-21. **Status: approved by Mason on 2026-12-21. S1 in the VM approved the same day.** The S1 and S2 run 3 results are added once they're in.
 
 ## Summary
 M1 is done except the last format-setting test (S2 run 3), which waits on the fixed build reaching the VM. Everything else in M1 passed. Most of M2 is also built and tested (see M2 progress). No agent was warned or fired.
