@@ -2,6 +2,7 @@
 #include <cstdio>
 
 #include "res/device/device.hpp"
+#include "res/device/format_writer.hpp"
 
 namespace res::device {
 
@@ -76,6 +77,10 @@ const char* to_string(EventKind k) noexcept {
     case EventKind::PropertyChanged: return "property changed";
     }
     return "?";
+}
+
+const char* to_string(WriteMethod m) noexcept {
+    return m == WriteMethod::PolicyConfig ? "policy-config" : "property-store";
 }
 
 } // namespace res::device

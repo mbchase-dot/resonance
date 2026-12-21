@@ -1,0 +1,34 @@
+# Spike S2: Setting a device's sample rate and bit depth
+
+Owner: Platform Audio. Status: **prototype built, waiting for a test in the Resonance-Test VM.** Not used by the app yet.
+
+## Question
+How can Resonance change the shared-mode ("Default Format") sample rate and bit depth that Windows uses for a device, the same setting as Sound control panel > device > Advanced?
+
+## Candidates
+
+| | A. `IPolicyConfig::SetDeviceFormat` | B. Write `PKEY_AudioEngine_DeviceFormat` |
+|---|---|---|
+| What it is | Undocumented COM interface the Sound control panel itself uses | Documented property key, written through `IMMDevice::OpenPropertyStore(STGM_READWRITE)` |
+| Documented? | No. IID/CLSID and vtable order come from community projects (com-policy-config crate, EarTrumpet, SoundSwitch). Microsoft can change it in any update. | The key is documented; writing it from an app is not a documented scenario. |
+| Admin? | Expected: no (the control panel doesn't elevate). **To verify.** | Expected: yes (endpoint property stores are under HKLM). **To verify.** |
+| Engine picks it up? | Expected: yes, immediately (it's the control panel path). **To verify.** | Unknown. Reports online say the stored value changes but the audio engine may not reload it until the device restarts. **To verify.** |
+
+## Prototype
+`resdev setformat <n> <rate> <depth> --method policy|property --yes` and `resdev restore <n> --method ... --yes` (src/res_device/win/format_writer.cpp).
+- Refuses to run without `--yes`.
+- Saves the **original** format bytes to `resdev-backup-<hash>.bin` on the first change, and never overwrites that file, so `restore` always returns to the true original.
+- Reads the stored format back after the write so the report shows what actually changed.
+
+## Test plan (VM first, never on Mason's PC without asking)
+In the Resonance-Test VM (VirtualBox HD Audio device), as a standard user and then as admin:
+1. `resdev list` and note the device format.
+2. `resdev formats <n>` to pick a supported target (e.g. 44.1 kHz/16 or 48 kHz/24).
+3. For each method: `setformat` → check Sound control panel shows the new format → play audio in a browser while switching (does the stream survive or glitch?) → `restore` → confirm it matches the original.
+4. Record HRESULTs, admin needed or not, and whether `resdev list`'s "engine mix format" follows.
+
+## Results
+_Pending the VM test._
+
+## Recommendation (provisional)
+Use **A** behind the `IFormatWriter` interface if it works without admin, with a runtime check that the stored format actually changed and a fallback to opening the Sound control panel with instructions. Keep **B** only if A breaks. Either way the uninstaller restores every format it changed (risk R3, R6).

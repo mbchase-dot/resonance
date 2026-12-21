@@ -2,7 +2,10 @@
 //   resdev list              all endpoints, their state and formats
 //   resdev formats <n|id>    which sample rates / bit depths the hardware accepts (exclusive probe)
 //   resdev watch             print hot-plug and default-device events until Ctrl+C
-// Read-only: it never changes a device setting.
+// Those three are read-only. Spike S2 adds two commands that CHANGE SYSTEM AUDIO and refuse
+// to run without --yes (use them in the Resonance-Test VM first):
+//   resdev setformat <n|id> <rate> <16|24|24in32|32|f32> --method policy|property --yes
+//   resdev restore   <n|id> --method policy|property --yes   (writes back the saved backup)
 
 #include <windows.h>
 #include <objbase.h>
@@ -10,10 +13,16 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <mutex>
+#include <optional>
+#include <cstdlib>
+#include <fstream>
 #include <string>
+#include <vector>
 
 #include "res/device/device.hpp"
+#include "res/device/format_writer.hpp"
 
 using namespace res::device;
 
@@ -48,21 +57,20 @@ int cmd_list(IDeviceBackend& b) {
     return 0;
 }
 
-int cmd_formats(IDeviceBackend& b, const char* which) {
-    const auto devices = b.enumerate();
-    const DeviceInfo* dev = nullptr;
+const DeviceInfo* find_device(const std::vector<DeviceInfo>& devices, const char* which) {
     char* end = nullptr;
     const unsigned long idx = std::strtoul(which, &end, 10);
-    if (end && *end == '\0' && idx < devices.size()) {
-        dev = &devices[idx];
-    } else {
-        for (const auto& d : devices)
-            if (d.id == which) dev = &d;
-    }
-    if (!dev) {
-        std::fprintf(stderr, "No device '%s'. Run 'resdev list' for numbers.\n", which);
-        return 2;
-    }
+    if (end && *end == '\0' && idx < devices.size()) return &devices[idx];
+    for (const auto& d : devices)
+        if (d.id == which) return &d;
+    std::fprintf(stderr, "No device '%s'. Run 'resdev list' for numbers.\n", which);
+    return nullptr;
+}
+
+int cmd_formats(IDeviceBackend& b, const char* which) {
+    const auto devices = b.enumerate();
+    const DeviceInfo* dev = find_device(devices, which);
+    if (!dev) return 2;
     if (dev->state != State::Active) {
         std::fprintf(stderr, "'%s' is %s; formats can only be probed on active devices.\n", dev->name.c_str(),
                      to_string(dev->state));
@@ -104,8 +112,114 @@ int cmd_watch(IDeviceBackend& b) {
     return 0;
 }
 
+bool has_flag(int argc, char** argv, const char* flag) {
+    for (int i = 1; i < argc; ++i)
+        if (!std::strcmp(argv[i], flag)) return true;
+    return false;
+}
+
+const char* flag_value(int argc, char** argv, const char* flag) {
+    for (int i = 1; i + 1 < argc; ++i)
+        if (!std::strcmp(argv[i], flag)) return argv[i + 1];
+    return nullptr;
+}
+
+std::optional<WriteMethod> parse_method(const char* m) {
+    if (m && !std::strcmp(m, "policy")) return WriteMethod::PolicyConfig;
+    if (m && !std::strcmp(m, "property")) return WriteMethod::PropertyStore;
+    return std::nullopt;
+}
+
+std::string backup_path(const std::string& id) {
+    std::uint32_t h = 2166136261u; // FNV-1a of the endpoint id
+    for (unsigned char c : id) h = (h ^ c) * 16777619u;
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "resdev-backup-%08x.bin", h);
+    return buf;
+}
+
+void print_write(const WriteResult& r) {
+    std::printf("%s\n", r.message.c_str());
+    std::printf("  before: %s\n", r.before ? describe(*r.before).c_str() : "(unreadable)");
+    std::printf("  after:  %s\n", r.after ? describe(*r.after).c_str() : "(unreadable)");
+}
+
+int cmd_setformat(IDeviceBackend& b, int argc, char** argv) {
+    if (argc < 5) return 1;
+    const auto devices = b.enumerate();
+    const DeviceInfo* dev = find_device(devices, argv[2]);
+    if (!dev) return 2;
+    const auto method = parse_method(flag_value(argc, argv, "--method"));
+    if (!method) {
+        std::fprintf(stderr, "--method policy|property is required.\n");
+        return 1;
+    }
+    PcmFormat f;
+    f.sample_rate = static_cast<std::uint32_t>(std::strtoul(argv[3], nullptr, 10));
+    f.channels = dev->mix_format ? dev->mix_format->channels : std::uint16_t{2};
+    const std::string depth = argv[4];
+    if (depth == "16") f = {f.sample_rate, 16, 16, f.channels, SampleType::Int};
+    else if (depth == "24") f = {f.sample_rate, 24, 24, f.channels, SampleType::Int};
+    else if (depth == "24in32") f = {f.sample_rate, 32, 24, f.channels, SampleType::Int};
+    else if (depth == "32") f = {f.sample_rate, 32, 32, f.channels, SampleType::Int};
+    else if (depth == "f32") f = {f.sample_rate, 32, 32, f.channels, SampleType::Float};
+    else {
+        std::fprintf(stderr, "Bit depth must be 16, 24, 24in32, 32 or f32.\n");
+        return 1;
+    }
+    std::printf("Device: %s\nTarget: %s via %s\n", dev->name.c_str(), describe(f).c_str(), to_string(*method));
+    if (!has_flag(argc, argv, "--yes")) {
+        std::printf("Not changed. This alters system audio settings; add --yes to do it.\n");
+        return 6;
+    }
+    auto w = make_platform_format_writer();
+    if (!w) return 5;
+    const auto r = w->set_format(dev->id, f, *method);
+    print_write(r);
+    if (!r.backup.empty()) {
+        const std::string path = backup_path(dev->id);
+        std::ifstream exists(path, std::ios::binary);
+        if (!exists) { // keep the very first backup: it is the true original
+            std::ofstream out(path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(r.backup.data()), static_cast<std::streamsize>(r.backup.size()));
+            std::printf("Original format saved to %s (use 'resdev restore').\n", path.c_str());
+        }
+    }
+    return r.ok ? 0 : 7;
+}
+
+int cmd_restore(IDeviceBackend& b, int argc, char** argv) {
+    if (argc < 3) return 1;
+    const auto devices = b.enumerate();
+    const DeviceInfo* dev = find_device(devices, argv[2]);
+    if (!dev) return 2;
+    const auto method = parse_method(flag_value(argc, argv, "--method"));
+    if (!method) {
+        std::fprintf(stderr, "--method policy|property is required.\n");
+        return 1;
+    }
+    const std::string path = backup_path(dev->id);
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        std::fprintf(stderr, "No backup %s for this device.\n", path.c_str());
+        return 2;
+    }
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (!has_flag(argc, argv, "--yes")) {
+        std::printf("Would restore %s from %s. Add --yes to do it.\n", dev->name.c_str(), path.c_str());
+        return 6;
+    }
+    auto w = make_platform_format_writer();
+    if (!w) return 5;
+    const auto r = w->restore(dev->id, bytes, *method);
+    print_write(r);
+    return r.ok ? 0 : 7;
+}
+
 int usage() {
-    std::printf("usage: resdev list | formats <number|id> | watch\n");
+    std::printf("usage: resdev list | formats <n|id> | watch\n"
+                "       resdev setformat <n|id> <rate> <16|24|24in32|32|f32> --method policy|property --yes\n"
+                "       resdev restore <n|id> --method policy|property --yes\n");
     return 1;
 }
 
@@ -132,6 +246,12 @@ int main(int argc, char** argv) {
             rc = cmd_formats(*backend, argv[2]);
         } else if (!std::strcmp(argv[1], "watch")) {
             rc = cmd_watch(*backend);
+        } else if (!std::strcmp(argv[1], "setformat")) {
+            rc = cmd_setformat(*backend, argc, argv);
+            if (rc == 1) usage();
+        } else if (!std::strcmp(argv[1], "restore")) {
+            rc = cmd_restore(*backend, argc, argv);
+            if (rc == 1) usage();
         } else {
             rc = usage();
         }
