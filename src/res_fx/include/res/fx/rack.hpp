@@ -70,6 +70,9 @@ public:
     void reset() noexcept override;
     std::uint32_t tail_samples() const override;
     dsp::EffectInfo info() const override;
+    // For every slot that is bypassed here while the slot with the same id and effect is still
+    // sounding in the playing rack: its bypass, so that the tail outlives the swap.
+    void unfinished_changes(const dsp::Effect& playing, std::vector<dsp::PastChange>& out) const override;
 
     // Control thread. Valid after prepare(). `slot` is the position in the chain.
     std::size_t size() const noexcept { return slots_.size(); }
@@ -102,8 +105,13 @@ private:
         std::atomic<double> avg_us{0.0};
         std::atomic<double> peak_us{0.0};
         std::atomic<bool> running{false};
+        // When it was switched on and then bypassed, in frames_. off_at = kNotYet while it is on.
+        std::atomic<std::uint64_t> on_since{0};
+        std::atomic<std::uint64_t> off_at{0};
     };
 
+    std::size_t id_of(std::size_t slot) const noexcept { return slots_[slot]->id == kAutoId ? slot : slots_[slot]->id; }
+    void mark_start() noexcept;
     static bool wants_to_run(const Slot& s) noexcept;
     void process_slot(Slot& s, dsp::Block& block) noexcept;
     void process_slot_chunk(Slot& s, dsp::Block& block) noexcept;
@@ -115,6 +123,8 @@ private:
     double* g_ = nullptr;      // per-frame input gain for the current block
     double* w_ = nullptr;      // per-frame wet amount for the current block
     std::uint32_t latency_ = 0;
+    std::uint64_t frames_ = 0; // processed since the last reset()
+    const void* thread_ = nullptr; // that called process() last, see this_thread()
     bool metering_ = true;
     bool ready_ = false; // prepare() succeeded
 };

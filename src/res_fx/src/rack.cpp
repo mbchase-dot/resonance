@@ -9,6 +9,14 @@ namespace res::fx {
 using dsp::Block;
 using dsp::ParamId;
 
+namespace {
+// Tells threads apart that exist at the same time. No <thread> on the real-time path.
+const void* this_thread() noexcept {
+    static thread_local char here = 0;
+    return &here;
+}
+} // namespace
+
 bool Rack::add(std::unique_ptr<dsp::Effect> effect, SlotState initial, bool pinned_last, std::uint16_t slot_id) {
     if (!effect || slots_.size() >= kMaxSlots) return false;
     auto s = std::make_unique<Slot>();
@@ -28,7 +36,7 @@ bool Rack::prepare(const dsp::StreamSpec& spec, dsp::Arena& arena) {
     spec_ = spec;
     std::stable_partition(slots_.begin(), slots_.end(), [](const auto& s) { return !s->pinned_last; });
     for (std::size_t i = 0; i < slots_.size(); ++i) // every slot is found by its own id, or two share one
-        if (position_of(slots_[i]->id == kAutoId ? i : slots_[i]->id) != i) return false;
+        if (position_of(id_of(i)) != i) return false;
     const std::size_t block = static_cast<std::size_t>(spec.channels) * spec.max_block_frames;
     dry_ = arena.allocate<double>(block);
     wet_ = arena.allocate<double>(block);
@@ -64,12 +72,31 @@ bool Rack::prepare(const dsp::StreamSpec& spec, dsp::Arena& arena) {
         }
     }
     ready_ = true;
+    mark_start();
     return true;
+}
+
+// Frame 0 of what unfinished_changes() counts in.
+void Rack::mark_start() noexcept {
+    frames_ = 0;
+    for (auto& s : slots_) {
+        s->on_since.store(0, std::memory_order_relaxed);
+        s->off_at.store(s->state.bypassed ? 0 : dsp::PastChange::kNotYet, std::memory_order_relaxed);
+    }
 }
 
 void Rack::process(Block& block) noexcept {
     if (!ready_ || block.channel_count() > spec_.channels || block.frames() == 0) return;
+    if (metering_ && thread_ != this_thread()) {
+        // What the control thread needed to warm the rack up says nothing about the real-time thread.
+        thread_ = this_thread();
+        for (auto& s : slots_) {
+            s->avg_us.store(0.0, std::memory_order_relaxed);
+            s->peak_us.store(0.0, std::memory_order_relaxed);
+        }
+    }
     for (auto& s : slots_) process_slot(*s, block);
+    frames_ += block.frames();
 }
 
 bool Rack::wants_to_run(const Slot& s) noexcept {
@@ -204,8 +231,14 @@ void Rack::set_param(ParamId id, double value) noexcept {
         const bool bypass = value >= 0.5;
         if (bypass == s.state.bypassed) return;
         s.state.bypassed = bypass;
+        const bool was_ramping = s.gain.ramping();
         s.gain.set_target(bypass ? 0.0 : 1.0);
-        if (!bypass) { // back on: the effect continues where it is (reset only if it had stopped)
+        if (bypass) {
+            s.off_at.store(frames_, std::memory_order_relaxed);
+        } else { // back on: the effect continues where it is (reset only if it had stopped)
+            // Most of the earlier sound may still be ringing: then it counts as on all along.
+            if (!was_ramping && s.state.tail_remaining <= s.tail / 2) s.on_since.store(frames_, std::memory_order_relaxed);
+            s.off_at.store(dsp::PastChange::kNotYet, std::memory_order_relaxed);
             s.state.tail_remaining = 0;
             s.tail_started = false;
         }
@@ -221,8 +254,24 @@ void Rack::set_param(ParamId id, double value) noexcept {
 
 std::size_t Rack::position_of(std::size_t slot_id) const noexcept {
     std::size_t i = 0;
-    while (i < slots_.size() && (slots_[i]->id == kAutoId ? i : slots_[i]->id) != slot_id) ++i;
+    while (i < slots_.size() && id_of(i) != slot_id) ++i;
     return i;
+}
+
+void Rack::unfinished_changes(const dsp::Effect& playing, std::vector<dsp::PastChange>& out) const {
+    const auto* old = dynamic_cast<const Rack*>(&playing);
+    if (!old || !ready_) return;
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+        const Slot& s = *slots_[i];
+        const std::size_t k = old->position_of(id_of(i));
+        if (!s.state.bypassed || s.tail == 0 || k == old->size()) continue;
+        const Slot& o = *old->slots_[k];
+        if (o.effect->info().id != s.effect->info().id || !o.running.load(std::memory_order_relaxed)) continue;
+        // An effect's tail is what is left 60 dB down; half as much again takes that to 90 dB.
+        const std::uint32_t lead = s.tail + s.tail / 2 + s.latency;
+        out.push_back({param(id_of(i), kBypass), 0.0, 1.0, o.on_since.load(std::memory_order_relaxed),
+                       o.off_at.load(std::memory_order_relaxed), lead});
+    }
 }
 
 void Rack::reset() noexcept {
@@ -243,6 +292,7 @@ void Rack::reset() noexcept {
         if (s.gdelay) std::fill_n(s.gdelay, s.delay_len, s.gain.current());
         s.delay_pos = 0;
     }
+    mark_start();
 }
 
 std::uint32_t Rack::tail_samples() const {

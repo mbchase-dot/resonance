@@ -8,8 +8,10 @@
 //                                         log, wait, throw or do I/O)
 
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "res/dsp/arena.hpp"
 #include "res/dsp/stream.hpp"
@@ -42,6 +44,18 @@ struct EffectInfo {
     std::uint32_t latency_frames;    // reported to the UI and the latency budget
 };
 
+// A parameter change that is over but whose consequences are still being heard, such as the bypass
+// of a reverb that is ringing out. See Effect::unfinished_changes().
+struct PastChange {
+    static constexpr std::uint64_t kNotYet = std::numeric_limits<std::uint64_t>::max();
+    ParamId param;
+    double before, after;
+    // `before` applied from frame `since` to frame `at`, counted from when the playing effect was
+    // last reset. at = kNotYet: it still does, the change comes with the swap.
+    std::uint64_t since, at;
+    std::uint32_t lead_frames; // how much of that time still matters, counted back from `at`
+};
+
 class Effect {
 public:
     virtual ~Effect() = default;
@@ -64,6 +78,15 @@ public:
     virtual std::uint32_t tail_samples() const = 0;
 
     virtual EffectInfo info() const = 0;
+
+    // Control thread. This effect is about to replace `playing`, the one with the same key in the
+    // graph that is heard now. Lists the changes `playing` has been through, and this one was
+    // built with, that GraphHost must repeat on this one. `playing` runs on the real-time thread
+    // meanwhile: read only what never changes after prepare(), and atomics.
+    virtual void unfinished_changes(const Effect& playing, std::vector<PastChange>& out) const {
+        static_cast<void>(playing);
+        static_cast<void>(out);
+    }
 };
 
 } // namespace res::dsp

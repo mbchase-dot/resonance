@@ -12,6 +12,7 @@ set_target_properties(doctest PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "$
 add_executable(res_tests
   test_main.cpp
   test_spsc_ring.cpp
+  test_history_ring.cpp
   test_gain.cpp
   test_formats.cpp
   test_device_mock.cpp

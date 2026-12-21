@@ -19,6 +19,7 @@ public:
         return buf_ != nullptr;
     }
     void process(dsp::Block& b) noexcept override {
+        frames_ += b.frames();
         std::uint32_t pos = pos_;
         for (std::uint32_t c = 0; c < b.channel_count(); ++c) {
             double* line = buf_ + static_cast<std::size_t>(c) * d_;
@@ -39,6 +40,8 @@ public:
     }
     std::uint32_t tail_samples() const override { return d_ * 40; } // 0.5^40: inaudible
     dsp::EffectInfo info() const override { return {"test.echo", "Echo", {}, {}, 0, 0}; }
+
+    std::uint64_t frames_ = 0; // processed since it was made
 
 private:
     std::uint32_t d_;
@@ -96,6 +99,7 @@ public:
     }
     void process(dsp::Block& b) noexcept override {
         ++blocks_;
+        frames_ += b.frames();
         largest_ = std::max(largest_, b.frames());
         within_spec_ = within_spec_ && b.frames() <= max_block_ && b.channel_count() <= channels_;
         for (std::uint32_t c = 0; c < b.channel_count(); ++c)
@@ -113,6 +117,7 @@ public:
     double gain_;
     std::uint32_t max_block_ = 0, channels_ = 0, largest_ = 0;
     int blocks_ = 0, params_ = 0;
+    std::uint64_t frames_ = 0;
     dsp::ParamId last_id_ = 0;
     bool within_spec_ = true;
 };

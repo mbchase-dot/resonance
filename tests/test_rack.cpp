@@ -3,8 +3,11 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <numeric>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <doctest/doctest.h>
@@ -169,7 +172,7 @@ TEST_CASE("a pinned limiter always runs last") {
     CHECK(dynamic_cast<TruePeakLimiter*>(&g.rack.effect(2)) != nullptr);
 }
 
-TEST_CASE("rack process and set_param do not allocate; CPU meter reports") {
+TEST_CASE("rack process and set_param neither allocate nor wait; CPU meter reports") {
     Rig g;
     SlotState on;
     on.bypassed = false;
@@ -180,6 +183,7 @@ TEST_CASE("rack process and set_param do not allocate; CPU meter reports") {
     std::vector<double> out;
     std::uint32_t t = 0;
     res::test::reset_rt_allocations();
+    res::test::reset_rt_waits();
     for (int b = 0; b < 100; ++b) {
         res::test::RtScope rt;
         if (b == 10) g.rack.set_param(Rack::param(0, Rack::kBypass), 1);
@@ -193,6 +197,7 @@ TEST_CASE("rack process and set_param do not allocate; CPU meter reports") {
     }
     CHECK(res::test::rt_allocations() == 0);
     CHECK(res::test::rt_frees() == 0);
+    CHECK(res::test::rt_waits() == 0);
     CHECK(g.rack.cost(2).avg_us_per_block > 0.0);
     CHECK(g.rack.cost(2).peak_us_per_block >= g.rack.cost(2).avg_us_per_block);
 }
@@ -422,7 +427,7 @@ TEST_CASE("fixed slot ids: parameters follow the effect through a reorder") {
         g->set_warmup_frames(4800);
         return g;
     };
-    GraphHost host(spec);
+    GraphHost host(spec, 20.0, 10000.0, 0); // a live warm-up, to have the time
     auto g = build(true, a1, b1);
     REQUIRE(host.submit(g));
     play(host, 0, 480);
@@ -454,6 +459,203 @@ TEST_CASE("slot ids: position by default, found after pinning, never shared") {
     REQUIRE(twice.rack.add(std::make_unique<Tagged>(1)));               // id 0, its position
     REQUIRE(twice.rack.add(std::make_unique<Tagged>(2), {}, false, 0)); // also 0
     CHECK_FALSE(twice.prepare());
+}
+
+// ---- F4: a swap and the tail of a bypassed effect ----
+
+namespace {
+// White noise that depends only on the frame, so nothing repeats and an echo of the wrong moment shows.
+double noise(std::uint64_t t) {
+    std::uint64_t z = (t + 1) * 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return 0.5 * (static_cast<double>((z ^ (z >> 31)) >> 11) * 0x1p-52 - 1.0);
+}
+
+// Two hosts on the same audio and parameters; only one of them swaps.
+struct TailRig {
+    static constexpr std::uint16_t kEcho = 5;
+    const StreamSpec spec{48000, 2, 480};
+    GraphHost swapping{spec}, steady{spec};
+    std::vector<double> y, ref; // left channels
+    std::uint64_t t = 0;
+    const Echo* echo = nullptr; // of the graph built last
+
+    TailRig(bool on) {
+        swapping.set_submit_budget_ms(1e6); // whatever the speed of this machine
+        for (GraphHost* h : {&swapping, &steady}) {
+            auto g = build(on, false);
+            REQUIRE(h->submit(g));
+        }
+    }
+    std::unique_ptr<Graph> build(bool echo_on, bool reordered) {
+        auto rack = std::make_unique<Rack>();
+        if (reordered) REQUIRE(rack->add(slot_eq(), slot_on()));
+        SlotState state = slot_on(0.6);
+        state.bypassed = !echo_on;
+        auto e = std::make_unique<Echo>(4800, 0.5); // half as loud every 100 ms
+        echo = e.get();
+        REQUIRE(rack->add(std::move(e), state, false, kEcho));
+        if (!reordered) REQUIRE(rack->add(slot_eq(), slot_on()));
+        return as_graph(std::move(rack), spec);
+    }
+    void send(bool bypass) {
+        for (GraphHost* h : {&swapping, &steady}) REQUIRE(h->send_param({0, Rack::param(kEcho, Rack::kBypass), bypass ? 1.0 : 0.0}));
+    }
+    void swap(bool echo_on, bool reordered = false) {
+        swapping.collect();
+        auto g = build(echo_on, reordered);
+        REQUIRE(swapping.submit(g));
+    }
+    void play_ms(int ms) {
+        for (int b = 0; b < ms / 10; ++b, t += 480) {
+            for (auto [h, out] : {std::pair{&swapping, &y}, std::pair{&steady, &ref}}) {
+                std::vector<double> l(480), r(480);
+                for (std::uint32_t i = 0; i < 480; ++i) {
+                    l[i] = noise(t + i);
+                    r[i] = -l[i];
+                }
+                std::array<double*, 2> p{l.data(), r.data()};
+                Block block(p.data(), 2, 480);
+                h->process(block);
+                out->insert(out->end(), l.begin(), l.end());
+            }
+        }
+    }
+    double residual_db(std::size_t from = 0) const {
+        return worst_db({y.begin() + static_cast<std::ptrdiff_t>(from), y.end()}, {ref.begin() + static_cast<std::ptrdiff_t>(from), ref.end()});
+    }
+};
+} // namespace
+
+TEST_CASE("F4: the tail of a bypassed effect outlives a swap") {
+    SUBCASE("bypassed 0.1 s before the swap") {
+        TailRig rig(true);
+        rig.play_ms(3000);
+        rig.send(true);
+        rig.play_ms(100);
+        rig.swap(false);
+        rig.play_ms(3000);
+        CHECK_FALSE(rig.swapping.crossfading());
+        CHECK(rig.residual_db() < -80);
+    }
+    SUBCASE("moved in the chain by the swap") {
+        TailRig rig(true);
+        rig.play_ms(3000);
+        rig.send(true);
+        rig.play_ms(100);
+        rig.swap(false, true);
+        rig.play_ms(3000);
+        // Not exact: the 10 ms bypass ramp sounds a little different before the EQ than after it.
+        CHECK(rig.residual_db() < -45);
+        CHECK(rig.residual_db(3500 * 48) < -60); // the tail itself is still at -40 dBFS there
+    }
+    SUBCASE("bypassed in the same moment, before or after the graph was built") {
+        for (const bool built_first : {false, true}) {
+            CAPTURE(built_first);
+            TailRig rig(true);
+            rig.play_ms(3000);
+            std::unique_ptr<Graph> g;
+            if (built_first) g = rig.build(true, false);
+            rig.send(true);
+            if (!built_first) g = rig.build(false, false);
+            REQUIRE(rig.swapping.submit(g));
+            rig.play_ms(3000);
+            CHECK_FALSE(rig.swapping.crossfading());
+            CHECK(rig.residual_db() < -80);
+        }
+    }
+    SUBCASE("bypassed by the swap itself: as if by parameter in the block of the swap") {
+        TailRig rig(true);
+        rig.play_ms(3000);
+        rig.swap(false);
+        REQUIRE(rig.steady.send_param({0, Rack::param(TailRig::kEcho, Rack::kBypass), 1.0}));
+        rig.play_ms(3000);
+        CHECK(rig.residual_db(3000 * 48 + 960) < -80); // the same once the crossfade is over
+    }
+    SUBCASE("two swaps during one tail") {
+        TailRig rig(true);
+        rig.play_ms(3000);
+        rig.send(true);
+        rig.play_ms(100);
+        rig.swap(false);
+        rig.play_ms(100);
+        rig.swap(false);
+        rig.play_ms(3000);
+        CHECK(rig.residual_db() < -80);
+    }
+    SUBCASE("nothing is heard from before the effect was switched on") {
+        TailRig rig(false);
+        rig.play_ms(2000);
+        rig.send(false);
+        rig.play_ms(200);
+        rig.send(true);
+        rig.play_ms(50);
+        rig.swap(false);
+        rig.play_ms(3000);
+        CHECK(rig.residual_db() < -80);
+    }
+    SUBCASE("switched back on in time") {
+        TailRig rig(true);
+        rig.play_ms(3000);
+        rig.send(true);
+        rig.play_ms(100);
+        auto g = rig.build(false, false);
+        rig.send(false); // newer than the graph
+        rig.play_ms(100);
+        REQUIRE(rig.swapping.submit(g));
+        rig.play_ms(3000);
+        // The new echo has heard the 100 ms the old one was bypassed for, or the other way round;
+        // but it is on.
+        CHECK(rig.residual_db(rig.y.size() - 48000) < -80);
+    }
+}
+
+TEST_CASE("F4: a swap does not wake an effect whose tail is over") {
+    TailRig rig(true);
+    rig.play_ms(500);
+    rig.send(true);
+    rig.play_ms(5000); // the echo reports a tail of 4 s
+    auto g = rig.build(false, false);
+    const auto& rack = static_cast<const Rack&>(g->at(0));
+    REQUIRE(rig.swapping.submit(g));
+    rig.play_ms(100);
+    CHECK_FALSE(rack.running(rack.position_of(TailRig::kEcho)));
+    CHECK(rig.echo->frames_ == 0); // nor was it run in vain during the warm-up
+    CHECK(rig.residual_db() < -80);
+}
+
+// ---- reset() ----
+
+TEST_CASE("reset() makes a rack as good as new") {
+    const StreamSpec spec{48000, 2, 256};
+    auto build = [&](Rack& rack, Arena& arena) {
+        rack.set_metering(false);
+        REQUIRE(rack.add(std::make_unique<Echo>(700, 0.9), slot_on()));             // a long memory
+        REQUIRE(rack.add(std::make_unique<LatencyEffect>(300), slot_on(0.5)));      // uses the dry delay line
+        REQUIRE(rack.add(std::make_unique<LatencyEffect>(100)));                    // bypassed: only the delay line
+        REQUIRE(rack.add(slot_eq(), slot_on(0.7)));
+        REQUIRE(rack.prepare(spec, arena));
+    };
+    Arena used_arena(1 << 22), new_arena(1 << 22);
+    Rack used, fresh;
+    build(used, used_arena);
+    build(fresh, new_arena);
+    auto run = [&](Rack& rack, std::uint64_t from) {
+        std::vector<double> l(256), r(256);
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            l[i] = noise(from + i);
+            r[i] = noise(from + i + 1000);
+        }
+        std::array<double*, 2> p{l.data(), r.data()};
+        Block b(p.data(), 2, 256);
+        rack.process(b);
+        l.insert(l.end(), r.begin(), r.end());
+        return l;
+    };
+    for (std::uint64_t k = 0; k < 50; ++k) run(used, 5000 + k * 256);
+    used.reset();
+    for (std::uint64_t k = 0; k < 20; ++k) REQUIRE(run(used, k * 256) == run(fresh, k * 256));
 }
 
 // ---- CPU meter ----
@@ -544,4 +746,26 @@ TEST_CASE("CPU meter shows 0 for a slot that has stopped") {
     CHECK_FALSE(g.rack.running(0));
     CHECK(g.rack.cost(0).avg_us_per_block == 0.0);
     CHECK(g.rack.cost(0).peak_us_per_block == 0.0);
+}
+
+TEST_CASE("CPU meter starts afresh when another thread takes over") {
+    // GraphHost warms a rack up on the control thread, in other block sizes and at its own pace.
+    Rig g;
+    std::vector<double> log;
+    REQUIRE(g.rack.add(std::make_unique<Busy>(500.0, log), slot_on()));
+    REQUIRE(g.rack.prepare(g.spec, g.arena));
+    std::thread([&] {
+        std::vector<double> l(256 * 100), r(256 * 100);
+        std::array<double*, 2> p{l.data(), r.data()};
+        Block b(p.data(), 2, 256 * 100); // 100 pieces: 50 ms
+        g.rack.process(b);
+    }).join();
+    CHECK(g.rack.cost(0).avg_us_per_block >= 100 * 500);
+    CHECK(g.rack.cost(0).peak_us_per_block >= 100 * 500);
+    std::vector<double> out;
+    std::uint32_t t = 0;
+    g.run(256, sine, out, t); // 0.5 ms, and as much as 25 if this thread is interrupted
+    CHECK(g.rack.cost(0).avg_us_per_block >= 500);
+    CHECK(g.rack.cost(0).avg_us_per_block < 50 * 500);
+    CHECK(g.rack.cost(0).peak_us_per_block < 50 * 500);
 }
