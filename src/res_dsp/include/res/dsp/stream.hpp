@@ -2,6 +2,9 @@
 // Stream description and audio block types shared by every DSP module.
 // Portable: no OS headers (see docs/architecture.md section 2.1).
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -22,6 +25,12 @@ struct StreamSpec {
     ChannelLayout layout = ChannelLayout::Stereo;
 };
 
+// False for streams the engine cannot process. prepare() must refuse these.
+inline bool is_supported(const StreamSpec& s) noexcept {
+    return s.channels >= 1 && s.channels <= kMaxChannels && s.max_block_frames >= 1 &&
+           std::isfinite(s.sample_rate) && s.sample_rate > 0.0;
+}
+
 // A block of planar 64-bit float audio, processed in place.
 // Channel pointers are owned by the caller; Block itself never allocates.
 class Block {
@@ -40,5 +49,25 @@ private:
     std::uint32_t channel_count_;
     std::uint32_t frames_;
 };
+
+// Calls fn(Block&) on consecutive pieces of `block`, none longer than max_frames, so a host that
+// sends more than it announced cannot overrun buffers sized for max_block_frames.
+// The block must have at most kMaxChannels channels.
+template <typename Fn>
+void for_each_chunk(Block& block, std::uint32_t max_frames, Fn&& fn) noexcept {
+    const std::uint32_t frames = block.frames();
+    if (frames <= max_frames) {
+        if (frames > 0) fn(block);
+        return;
+    }
+    std::array<double*, kMaxChannels> p{};
+    for (std::uint32_t done = 0; done < frames;) {
+        const std::uint32_t n = std::min(max_frames, frames - done);
+        for (std::uint32_t c = 0; c < block.channel_count(); ++c) p[c] = block.channel(c).data() + done;
+        Block piece(p.data(), block.channel_count(), n);
+        fn(piece);
+        done += n;
+    }
+}
 
 } // namespace res::dsp

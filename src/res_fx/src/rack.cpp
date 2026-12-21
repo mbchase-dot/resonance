@@ -9,7 +9,7 @@ namespace res::fx {
 using dsp::Block;
 using dsp::ParamId;
 
-bool Rack::add(std::unique_ptr<dsp::Effect> effect, SlotState initial, bool pinned_last) {
+bool Rack::add(std::unique_ptr<dsp::Effect> effect, SlotState initial, bool pinned_last, std::uint16_t slot_id) {
     if (!effect || slots_.size() >= kMaxSlots) return false;
     auto s = std::make_unique<Slot>();
     s->effect = std::move(effect);
@@ -17,13 +17,18 @@ bool Rack::add(std::unique_ptr<dsp::Effect> effect, SlotState initial, bool pinn
     s->state.wet_dry = std::clamp(initial.wet_dry, 0.0, 1.0);
     s->state.tail_remaining = 0;
     s->pinned_last = pinned_last;
+    s->id = slot_id;
     slots_.push_back(std::move(s));
     return true;
 }
 
 bool Rack::prepare(const dsp::StreamSpec& spec, dsp::Arena& arena) {
+    ready_ = false;
+    if (!dsp::is_supported(spec)) return false;
     spec_ = spec;
     std::stable_partition(slots_.begin(), slots_.end(), [](const auto& s) { return !s->pinned_last; });
+    for (std::size_t i = 0; i < slots_.size(); ++i) // every slot is found by its own id, or two share one
+        if (position_of(slots_[i]->id == kAutoId ? i : slots_[i]->id) != i) return false;
     const std::size_t block = static_cast<std::size_t>(spec.channels) * spec.max_block_frames;
     dry_ = arena.allocate<double>(block);
     wet_ = arena.allocate<double>(block);
@@ -45,9 +50,12 @@ bool Rack::prepare(const dsp::StreamSpec& spec, dsp::Arena& arena) {
         s.active = !s.state.bypassed;
         s.running.store(s.active, std::memory_order_relaxed);
         s.needs_reset = false;
+        s.tail_started = false;
+        s.state.tail_remaining = 0;
         s.delay_len = s.latency;
         s.delay_pos = 0;
         s.delay = nullptr;
+        s.gdelay = nullptr;
         if (s.delay_len > 0) {
             s.delay = arena.allocate<double>(static_cast<std::size_t>(spec.channels) * s.delay_len);
             s.gdelay = arena.allocate<double>(s.delay_len);
@@ -55,14 +63,32 @@ bool Rack::prepare(const dsp::StreamSpec& spec, dsp::Arena& arena) {
             std::fill_n(s.gdelay, s.delay_len, s.gain.current());
         }
     }
+    ready_ = true;
     return true;
 }
 
 void Rack::process(Block& block) noexcept {
+    if (!ready_ || block.channel_count() > spec_.channels || block.frames() == 0) return;
     for (auto& s : slots_) process_slot(*s, block);
 }
 
+bool Rack::wants_to_run(const Slot& s) noexcept {
+    return s.gain.current() > 0.0 || s.gain.ramping() || s.state.tail_remaining > 0;
+}
+
 void Rack::process_slot(Slot& s, Block& block) noexcept {
+    const bool measure = metering_ && wants_to_run(s);
+    const auto t0 = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    dsp::for_each_chunk(block, spec_.max_block_frames, [&](Block& b) { process_slot_chunk(s, b); });
+    if (!measure) return;
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    const double avg = s.avg_us.load(std::memory_order_relaxed);
+    s.avg_us.store(avg == 0.0 ? us : avg + 0.05 * (us - avg), std::memory_order_relaxed);
+    const double peak = s.peak_us.load(std::memory_order_relaxed) * 0.999; // slow decay
+    s.peak_us.store(std::max(peak, us), std::memory_order_relaxed);
+}
+
+void Rack::process_slot_chunk(Slot& s, Block& block) noexcept {
     const std::uint32_t n = block.frames();
     const std::uint32_t chs = std::min(block.channel_count(), spec_.channels);
 
@@ -84,13 +110,14 @@ void Rack::process_slot(Slot& s, Block& block) noexcept {
         s.delay_pos = pos;
     };
 
-    const bool want = s.gain.current() > 0.0 || s.gain.ramping() || s.state.tail_remaining > 0;
-    if (!want) {
+    if (!wants_to_run(s)) {
         // Fully bypassed and silent: skip the effect, keep latency constant.
         if (s.active) {
             s.active = false;
             s.needs_reset = true;
             s.running.store(false, std::memory_order_relaxed);
+            s.avg_us.store(0.0, std::memory_order_relaxed);
+            s.peak_us.store(0.0, std::memory_order_relaxed);
         }
         delay_dry([&](std::uint32_t c) { return block.channel(c).data(); });
         if (s.gdelay) std::fill_n(s.gdelay, s.delay_len, 0.0);
@@ -107,7 +134,6 @@ void Rack::process_slot(Slot& s, Block& block) noexcept {
 
     const bool steady_full = !s.gain.ramping() && !s.wet.ramping() && s.gain.current() == 1.0 &&
                              s.wet.current() == 1.0;
-    const auto t0 = metering_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     if (steady_full) {
         // Common case: on, 100% wet. Process in place, no copies; the dry delay line
@@ -158,14 +184,6 @@ void Rack::process_slot(Slot& s, Block& block) noexcept {
         }
     }
 
-    if (metering_) {
-        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-        const double avg = s.avg_us.load(std::memory_order_relaxed);
-        s.avg_us.store(avg == 0.0 ? us : avg + 0.05 * (us - avg), std::memory_order_relaxed);
-        const double peak = s.peak_us.load(std::memory_order_relaxed) * 0.999; // slow decay
-        s.peak_us.store(std::max(peak, us), std::memory_order_relaxed);
-    }
-
     // Tail bookkeeping: once the input gain has reached 0, run for tail + latency more frames.
     if (s.state.bypassed && !s.gain.ramping() && s.gain.current() == 0.0) {
         if (!s.tail_started) {
@@ -178,7 +196,7 @@ void Rack::process_slot(Slot& s, Block& block) noexcept {
 }
 
 void Rack::set_param(ParamId id, double value) noexcept {
-    const std::size_t slot = id >> kSlotShift;
+    const std::size_t slot = position_of(id >> kSlotShift);
     const ParamId local = id & ((1u << kSlotShift) - 1);
     if (slot >= slots_.size()) return;
     Slot& s = *slots_[slot];
@@ -201,7 +219,14 @@ void Rack::set_param(ParamId id, double value) noexcept {
     if (local < kRackFieldBase) s.effect->set_param(local, value);
 }
 
+std::size_t Rack::position_of(std::size_t slot_id) const noexcept {
+    std::size_t i = 0;
+    while (i < slots_.size() && (slots_[i]->id == kAutoId ? i : slots_[i]->id) != slot_id) ++i;
+    return i;
+}
+
 void Rack::reset() noexcept {
+    if (!ready_) return;
     for (auto& sp : slots_) {
         Slot& s = *sp;
         s.effect->reset();
@@ -212,6 +237,8 @@ void Rack::reset() noexcept {
         s.active = !s.state.bypassed;
         s.needs_reset = false;
         s.running.store(s.active, std::memory_order_relaxed);
+        s.avg_us.store(0.0, std::memory_order_relaxed);
+        s.peak_us.store(0.0, std::memory_order_relaxed);
         if (s.delay) std::fill_n(s.delay, static_cast<std::size_t>(spec_.channels) * s.delay_len, 0.0);
         if (s.gdelay) std::fill_n(s.gdelay, s.delay_len, s.gain.current());
         s.delay_pos = 0;

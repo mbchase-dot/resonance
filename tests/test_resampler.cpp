@@ -1,12 +1,33 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <numbers>
+#include <numeric>
 #include <vector>
 
+#include "harness.hpp"
 #include "res/dsp/resampler.hpp"
 
 using res::dsp::Resampler;
+using res::test::tone_level_db;
+
+namespace {
+// Resamples `seconds` of a full-scale sine and returns the settled middle of the output.
+std::vector<double> resampled_tone(Resampler& r, std::uint32_t in_rate, double f, double seconds = 1.0) {
+    std::vector<double> x(static_cast<std::size_t>(in_rate * seconds));
+    for (std::size_t i = 0; i < x.size(); ++i)
+        x[i] = std::sin(2 * std::numbers::pi * std::fmod(f * static_cast<double>(i) / in_rate, 1.0));
+    std::vector<double> y(r.max_output(x.size()));
+    const double* ip = x.data();
+    double* op = y.data();
+    y.resize(r.process(&ip, x.size(), &op));
+    REQUIRE(y.size() > 4000);
+    return {y.begin() + 2000, y.end() - 2000};
+}
+} // namespace
 
 TEST_CASE("Resampler: ratios reduce and output length matches the rate change") {
     Resampler r;
@@ -45,4 +66,112 @@ TEST_CASE("Resampler: a 1 kHz tone keeps its level and frequency (44.1 -> 48 kHz
     int zc = 0;
     for (std::size_t i = 10001; i < 38000; ++i) zc += (y[i - 1] < 0) != (y[i] < 0);
     CHECK(std::abs(zc - 1167) <= 2);
+}
+
+TEST_CASE("Resampler: default is 128 taps") {
+    Resampler r;
+    REQUIRE(r.prepare(44100, 48000, 2));
+    CHECK(r.latency_input_frames() == 64);
+}
+
+TEST_CASE("Resampler: 48 -> 44.1 kHz alias rejection at default quality") {
+    // A tone at f above 22.05 kHz must vanish; what is left appears at 44100 - f. Measured there
+    // by windowed correlation (harness.hpp), which knows nothing of the filter design. The limits
+    // are the measured values rounded up; numpy with another window gives the same to 0.1 dB.
+    Resampler r;
+    REQUIRE(r.prepare(48000, 44100, 1));
+    auto alias = [&](double f) { return tone_level_db(resampled_tone(r, 48000, f), 44100 - f, 44100); };
+    CHECK(tone_level_db(resampled_tone(r, 48000, 21100), 21100, 44100) > -20); // the bin does see a real 21.1 kHz tone
+    const double at_23k = alias(23000);
+    CAPTURE(at_23k);
+    CHECK(at_23k < -152.0); // measured -152.1 dB (the spike's -144 dB, now met)
+    double worst = -400;
+    for (double f = 22750; f < 24000; f += 50) worst = std::max(worst, alias(f));
+    CAPTURE(worst);
+    CHECK(worst < -144.0); // measured -144.7 dB, at 22.9 kHz
+    // Still falling just above the new Nyquist frequency; these aliases land above 21.5 kHz.
+    CHECK(alias(22500) < -84.0); // measured -84.3 dB
+    CHECK(alias(22100) < -47.0); // measured -47.4 dB
+
+    // All of the residual, not only the expected alias.
+    const auto y = resampled_tone(r, 48000, 23000);
+    double sum = 0;
+    for (double v : y) sum += v * v;
+    CHECK(10 * std::log10(2 * sum / static_cast<double>(y.size())) < -150);
+
+    // The passband pays nothing for it.
+    for (double f : {20.0, 1000.0, 15000.0, 19000.0}) {
+        CAPTURE(f);
+        CHECK(std::abs(tone_level_db(resampled_tone(r, 48000, f, 2.0), f, 44100)) < 0.001);
+    }
+}
+
+TEST_CASE("Resampler: 44.1 -> 48 kHz images at default quality") {
+    // A tone at f also appears at 44100 - f, folded at 24 kHz.
+    Resampler r;
+    REQUIRE(r.prepare(44100, 48000, 1));
+    CHECK(tone_level_db(resampled_tone(r, 44100, 19000), 48000 - 25100, 48000) < -144);
+    CHECK(tone_level_db(resampled_tone(r, 44100, 1000), 48000 - 43100, 48000) < -144);
+}
+
+TEST_CASE("Resampler: bad settings are refused, and process() then does nothing") {
+    std::vector<double> x(1000, 0.5), y(5000, 7.0);
+    const double* ip[2] = {x.data(), x.data()};
+    double* op[2] = {y.data(), y.data()};
+    auto inert = [&](Resampler& r) {
+        CHECK(r.max_output(1000) == 0);
+        CHECK(r.process(ip, 1000, op) == 0);
+        CHECK(y == std::vector<double>(5000, 7.0));
+        r.reset();
+    };
+    Resampler never;
+    inert(never);
+
+    constexpr auto kMax = std::numeric_limits<std::uint32_t>::max();
+    const std::uint32_t negative = static_cast<std::uint32_t>(-44100);
+    const std::uint32_t bad[][3] = {{0, 48000, 2},        {48000, 0, 2},     {0, 0, 2},          {negative, 48000, 2},
+                                    {48000, negative, 2}, {1, 48000, 2},     {48000, 1, 2},      {1, 1, 2},
+                                    {kMax, kMax, 2},      {48000, kMax, 2},  {44100, 48001, 2},  {44100, 48000, 0},
+                                    {44100, 48000, 17},   {44100, 48000, kMax}};
+    for (const auto& b : bad) {
+        CAPTURE(b[0]);
+        CAPTURE(b[1]);
+        CAPTURE(b[2]);
+        Resampler fresh;
+        CHECK_FALSE(fresh.prepare(b[0], b[1], b[2]));
+        inert(fresh);
+        Resampler used; // a failed prepare() must not leave the old state half replaced
+        REQUIRE(used.prepare(44100, 48000, 2));
+        CHECK_FALSE(used.prepare(b[0], b[1], b[2]));
+        inert(used);
+        CHECK(used.prepare(44100, 48000, 2));
+    }
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (const Resampler::Quality& q : {Resampler::Quality{1 << 30, 15.0, 0.95}, Resampler::Quality{128, nan, 0.95},
+                                        Resampler::Quality{128, -1.0, 0.95}, Resampler::Quality{128, 15.0, nan},
+                                        Resampler::Quality{128, 15.0, 0.0}, Resampler::Quality{128, 15.0, 2.0}}) {
+        Resampler r;
+        CHECK_FALSE(r.prepare(44100, 48000, 2, q));
+        inert(r);
+    }
+}
+
+TEST_CASE("Resampler: every pair of standard rates produces the right amount of audio") {
+    const std::uint32_t rates[] = {8000, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000, 384000};
+    for (std::uint32_t in : rates)
+        for (std::uint32_t out : rates) {
+            CAPTURE(in);
+            CAPTURE(out);
+            Resampler r;
+            const bool ok = r.prepare(in, out, 1, {8, 5.0, 0.9}); // short filter: this is about counting
+            if (std::max(in, out) / std::gcd(in, out) > 2048) { // documented limit: 22.05 <-> 384 kHz
+                CHECK_FALSE(ok);
+                continue;
+            }
+            REQUIRE(ok);
+            std::vector<double> x(in / 10), y(r.max_output(x.size()));
+            const double* ip = x.data();
+            double* op = y.data();
+            CHECK(r.process(&ip, x.size(), &op) == out / 10);
+        }
 }

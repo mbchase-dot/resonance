@@ -26,4 +26,9 @@ double sweep_max_deviation_db(dsp::Effect& fx, const dsp::StreamSpec& spec,
 // (-400 when identical).
 double null_residual_dbfs(dsp::Effect& a, dsp::Effect& b, const dsp::StreamSpec& spec, int blocks = 50);
 
+// Level in dB (0 = sine of amplitude 1) of the component at frequency f, by direct correlation
+// under a Kaiser window (beta 30, sidelobes below -230 dB), so a strong tone does not hide a weak
+// one more than about 10 fs / x.size() away.
+double tone_level_db(const std::vector<double>& x, double f, double fs);
+
 } // namespace res::test
