@@ -13,12 +13,12 @@ Each hire below is a separate Claude agent started with its task cards and `docs
 | Role | Reports to | Agent | Status | Strikes | First cards |
 |---|---|---|---|---|---|
 | CEO / Orchestrator | Mason | Claude (this thread) | Active | — | M0 plan |
-| Head of People | CEO | — | Briefed | 0 | HR-1, HR-2 |
-| Chief Architect | CEO | — | Briefed | 0 | ARC-1, ARC-2 |
-| DSP Engineer | Architect | — | Briefed, starts M2 (S4 can start M1) | 0 | DSP-1…5, S4 |
-| Effects Engineer | Architect | — | Briefed, starts M2 | 0 | FX-1 |
-| Platform Audio Engineer | Architect | — | Briefed | 0 | PLT-1…3, S1–S3 |
-| UI Engineer | Architect | — | Briefed | 0 | UI-S5, UI-1 |
+| Head of People | CEO | Acting: CEO | Not hired separately | 0 | HR-1, HR-2 |
+| Chief Architect | CEO | Acting: CEO | Not hired separately | 0 | ARC-1, ARC-2 |
+| DSP Engineer | Architect | DSP agent #1 (hired 2026-12-21) | Active | 0 | FIX-DSP |
+| Effects Engineer | Architect | Effects agent #1 (hired 2026-12-21) | Active | 0 | FIX-FX |
+| Platform Audio Engineer | Architect | Platform agent #1 (hired 2026-12-21) | Active | 0 | FIX-PLT |
+| UI Engineer | Architect | UI agent #1 (hired 2026-12-21) | Active | 0 | FIX-UI |
 | QA & Performance Engineer | CEO (independent) | QA agent #1 (hired 2026-12-21) | Active: re-checking the self-graded M1/M2 cards | 0 | QA-RECHECK-1, then reviews every new card |
 | Tech Writer | CEO | — | Briefed | 0 | TW-1, TW-2 |
 
@@ -36,3 +36,4 @@ Each hire below is a separate Claude agent started with its task cards and `docs
 |---|---|---|
 | 2026-12-21 | Roster created, all roles briefed | M0 |
 | 2026-12-21 | Corrected: M1/early M2 done by the CEO acting in every role. Hired QA agent #1 for an independent recheck. Other roles are hired as their next cards start. | Mason approved real separate agents |
+| 2026-12-21 | Hired DSP, Effects, Platform and UI agents #1 for fix round 1. Hiring and logs stay with the CEO; grades come from QA. | QA-RECHECK-1 |

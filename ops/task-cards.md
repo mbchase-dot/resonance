@@ -154,3 +154,20 @@ Backlog: user guide, tooltips, changelog, "not a medical test" wording for the h
 **HR-1: Roster and logs**: keep `ops/roster.md` and `ops/performance-log.md` current; score every closed card within one turn of closure.
 **HR-2: Milestone HR summary** to the CEO at each milestone.
 **HR-3: Hiring requests** for new roles, each justified in the roster.
+
+---
+
+## Fix round 1 (from QA-RECHECK-1)
+
+Each card: the engineer reproduces the defect with a test that fails first, then fixes it. QA rechecks. Done only when QA passes it.
+
+**FIX-DSP (DSP Engineer): parametric EQ, graphic EQ, limiter.** D1, D2, D5, zipper noise, non-circular sweep tests, pre-amp auto-protection.
+- Zipper criterion clarified: *residual* = processed output minus the output of a reference that redesigns the filter every sample along the same parameter ramp. Peak residual below -90 dBFS for a 0 to 12 dB gain sweep on a full-scale-safe tone. (DSP-1 never defined "residual"; the limit is unchanged.)
+
+**FIX-FX (Effects Engineer): graph host, rack, resampler.** D3, D4, parameter queue in GraphHost, channel/block-size guards, resampler defaults and bad-rate guard, real alias measurement, click-free reorder test.
+
+**FIX-UI (UI Engineer): import and profiles.** D6, D7, tests in the shape of real files.
+
+**FIX-PLT (Platform Audio Engineer): S1 open items.** Read the shared memory from a normal user while audio plays; find why EFX never loads.
+
+Backlog: **DSP-2b**: graphic EQ that lands on the slider values (today neighbouring bands add up: all at +6 dB gives +9.9 dB at 1 kHz). Needs Mason's preference on the sound.
