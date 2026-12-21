@@ -3,6 +3,7 @@
 
 #include "win_util.hpp"
 
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -169,6 +170,56 @@ private:
 };
 
 } // namespace
+
+std::string describe_policy_config() {
+    std::string out;
+    char line[256];
+    ComPtr<IUnknown> unk;
+    HRESULT hr = CoCreateInstance(kCLSID_PolicyConfigClient, nullptr, CLSCTX_ALL, IID_IUnknown,
+                                  reinterpret_cast<void**>(unk.put()));
+    std::snprintf(line, sizeof line, "CoCreateInstance(PolicyConfigClient, IUnknown): %s\n", hr_text(hr).c_str());
+    out += line;
+    if (FAILED(hr)) return out;
+    struct Known {
+        const char* name;
+        IID iid;
+    };
+    // clang-format off
+    const Known known[] = {
+        {"IPolicyConfig (Win7+)    {f8679f50-850a-41cf-9c72-430f290290c8}", kIID_IPolicyConfig},
+        {"IPolicyConfigVista       {568b9108-44bf-40b4-9006-86afe5b5a620}", {0x568b9108, 0x44bf, 0x40b4, {0x90, 0x06, 0x86, 0xaf, 0xe5, 0xb5, 0xa6, 0x20}}},
+        {"IPolicyConfig10_1        {ca286fc3-91fd-42c3-8e9b-caafa66242e3}", {0xca286fc3, 0x91fd, 0x42c3, {0x8e, 0x9b, 0xca, 0xaf, 0xa6, 0x62, 0x42, 0xe3}}},
+        {"IPolicyConfig10          {00000000-0000-0000-c000-000000000046}?", {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}},
+    };
+    // clang-format on
+    for (const auto& k : known) {
+        void* p = nullptr;
+        hr = unk->QueryInterface(k.iid, &p);
+        std::snprintf(line, sizeof line, "QI %s: %s\n", k.name, hr_text(hr).c_str());
+        out += line;
+        if (SUCCEEDED(hr) && p) {
+            // Print where each vtable slot points (module + offset) without calling it.
+            void** vtbl = *reinterpret_cast<void***>(p);
+            for (int i = 0; i < 16; ++i) {
+                HMODULE mod = nullptr;
+                char name[MAX_PATH] = "?";
+                if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       static_cast<LPCSTR>(vtbl[i]), &mod) && mod) {
+                    GetModuleFileNameA(mod, name, MAX_PATH);
+                }
+                const char* base = std::strrchr(name, '\\');
+                std::snprintf(line, sizeof line, "    slot %2d: %p  %s+0x%llx\n", i, vtbl[i], base ? base + 1 : name,
+                              mod ? static_cast<unsigned long long>(static_cast<const char*>(vtbl[i]) -
+                                                                    reinterpret_cast<const char*>(mod))
+                                  : 0ull);
+                out += line;
+            }
+            static_cast<IUnknown*>(p)->Release();
+        }
+    }
+    return out;
+}
 
 std::unique_ptr<IFormatWriter> make_platform_format_writer() {
     auto w = std::make_unique<WinFormatWriter>();

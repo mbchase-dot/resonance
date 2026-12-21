@@ -238,7 +238,8 @@ int main(int argc, char** argv) {
     if (argc < 2) return usage();
     // The Sound control panel's policy interface lives in a single-threaded apartment; use one
     // for the commands that write, multithreaded otherwise.
-    const bool writes = !std::strcmp(argv[1], "setformat") || !std::strcmp(argv[1], "restore");
+    const bool writes = !std::strcmp(argv[1], "setformat") || !std::strcmp(argv[1], "restore") ||
+                        !std::strcmp(argv[1], "policy-probe");
     if (FAILED(CoInitializeEx(nullptr, writes ? COINIT_APARTMENTTHREADED : COINIT_MULTITHREADED))) {
         std::fprintf(stderr, "COM initialization failed.\n");
         return 5;
@@ -258,6 +259,9 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(argv[1], "setformat")) {
             rc = cmd_setformat(*backend, argc, argv);
             if (rc == 1) usage();
+        } else if (!std::strcmp(argv[1], "policy-probe")) {
+            std::printf("%s", describe_policy_config().c_str());
+            rc = 0;
         } else if (!std::strcmp(argv[1], "restore")) {
             rc = cmd_restore(*backend, argc, argv);
             if (rc == 1) usage();

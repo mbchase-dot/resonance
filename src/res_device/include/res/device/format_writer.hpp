@@ -37,6 +37,10 @@ public:
 };
 
 std::unique_ptr<IFormatWriter> make_platform_format_writer();
+
+// Diagnostics for the undocumented IPolicyConfig (spike S2): which interface ids the object
+// answers to and where its vtable slots point, without calling any of them. Windows only.
+std::string describe_policy_config();
 const char* to_string(WriteMethod m) noexcept;
 
 } // namespace res::device
