@@ -1,9 +1,9 @@
 # M1 milestone report: foundation, device layer, first DSP
 
-From: CEO. To: Mason. Date: 2026-12-21. **Asks for: sign-off on M1, and OK to continue M2.**
+From: CEO. To: Mason. Date: 2026-12-21. **Asks for: sign-off on M1, and OK to run spike S1 in the VM.**
 
 ## Summary
-M1 is done except the last format-setting test (S2 run 3), which waits on the fixed build reaching the VM. Everything else in M1 passed, and most of the M2 DSP work is already built and tested. No agent was warned or fired.
+M1 is done except the last format-setting test (S2 run 3), which waits on the fixed build reaching the VM. Everything else in M1 passed. Most of M2 is also built and tested (see M2 progress). No agent was warned or fired.
 
 ## What shipped
 | Area | Result | Proof |
@@ -43,7 +43,19 @@ Resonance-Test (Windows 11 in VirtualBox) is set up, with VB-Cable as a virtual 
 - R1 (kernel driver signing) unchanged: phase 2 only.
 
 ## HR summary
-Scored 15 task cards; all on track and within budget; no warnings or firings. Honest note: so far I (the CEO) did each role's work myself rather than running separate worker agents, because the work was sequential and small. Every card is logged under the role that owns it (ops/performance-log.md). From M2 on, I can run separate workers for parallel cards if you want, at more token cost.
+Scored 18 task cards; all on track and within budget; no warnings or firings. Honest note: so far I (the CEO) did each role's work myself rather than running separate worker agents, because the work was sequential and small. Every card is logged under the role that owns it (ops/performance-log.md). From M2 on, I can run separate workers for parallel cards if you want, at more token cost.
 
-## Next (M2)
-Config + Equalizer APO/AutoEQ preset import (UI-2), effects rack host (FX-1), offline sweep/null harness and CPU bench (QA-1), then S1 in the VM. Format setting (PLT-4) is built once S2 is signed off.
+## M2 progress (done while waiting on S2)
+| Card | Result |
+|---|---|
+| UI-2 Equalizer APO / AutoEQ import + export | Reads and writes Equalizer APO text, including AutoEQ and REW exports. Keeps every supported field exactly; lines we don't support yet (GraphicEQ, Include, Device...) are kept as comments, never dropped. Our filters match Equalizer APO's sound to within 0.000001 dB. |
+| UI-2 profile files | One readable `.toml` file per profile (EQ, limiter, optional device for auto-switching). Bad files are refused with a reason; files from a newer version are not misread. |
+| FX-1 effects rack | Effects can be switched on/off and mixed wet/dry without clicks; a reverb or delay rings out after you switch it off, then costs no CPU. Latency stays constant. Limiter is always last. |
+| QA-1 harness + bench | Test harness proven to catch a 3% filter error and a 0.01 dB gain error. CPU bench: 10-band EQ + 31-band graphic EQ + limiter = **1.2% of one core** on a slow 2.3 GHz server core (budget 2%). |
+
+CI is green on Linux gcc, Linux clang and Windows MSVC. 48 test cases, 322,000 checks.
+
+## Next
+1. S2 run 3 in the VM (needs the new resdev.exe in vm-share), then PLT-4 (format setting in the app).
+2. **S1, the APO spike, in the VM.** This installs a test audio effect DLL into the VM's audio engine and needs admin inside the VM (never on your PC). It's the gate for M3. I'll ask before starting.
+3. Linear-phase EQ option, and the tray's EQ page using the new import.
