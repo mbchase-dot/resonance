@@ -22,10 +22,25 @@ Owner: QA & Performance. Status: **draft for CEO/Architect approval.**
 | Clean uninstall | Export `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio` and file list before install and after uninstall; diff must be empty. |
 
 ## Already in place
-- `res_tests`: ring buffer, gain null test, ramp smoothness, format math, mock device backend.
+- `res_tests`: unit tests for every DSP card, the rack, the Equalizer APO importer, and the device layer (mock backend).
+- Rt-safety detector: counts heap allocations on the audio thread; every processor and the rack are checked (0 allowed).
+- Offline harness (`tests/harness.hpp`): sweep via impulse response + DFT, and null test between two processors. Proven to catch a 3% filter-frequency error and a 0.01 dB gain error.
+- `res_bench`: time per 10 ms block and share of one core, per processor and for the chain. Runs as a smoke test in CI (numbers not gated there, CI machines vary).
 - `tools/check_no_os_headers.py` in CI.
 - CI on every push: Linux gcc and clang, Windows MSVC.
 
+### First res_bench numbers (2026-12-21, Release, container Xeon 2.3 GHz, 48 kHz stereo, 480-frame blocks)
+| Processor | us/block | % of one core |
+|---|---|---|
+| Parametric EQ, 10 bands | 22.3 | 0.22% |
+| Parametric EQ, 32 bands | 70.8 | 0.71% |
+| Graphic EQ, 31 bands all active | 72.2 | 0.72% |
+| True-peak limiter | 24.4 | 0.24% |
+| Rack: PEQ 10 + GEQ 31 + limiter | 115.6 | 1.16% |
+| Rack: everything bypassed | 0.03 | 0.00% |
+
+Core path (EQ + limiter) is well under the 2% budget on a slow server core. Spatializer and effects come in M4.
+
 ## Next
-- Rt-safety detector (abort on allocation from the audio thread in debug builds) with the first DSP card.
-- `res_bench` with the first EQ code (M2).
+- Run res_bench on Mason's PC and in the 2-core capped VM (mid-range stand-in).
+- In-APO CPU metering and loopback latency once the APO exists (M3).

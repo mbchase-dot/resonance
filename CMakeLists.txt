@@ -8,6 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(RES_BUILD_TESTS "Build unit tests" ON)
 option(RES_WARNINGS_AS_ERRORS "Treat warnings as errors" ON)
+option(RES_BUILD_BENCH "Build res_bench (CPU cost per processor)" ON)
 
 # Common warning flags, applied per target via res_set_warnings().
 function(res_set_warnings target)
@@ -42,4 +43,13 @@ endif()
 if(RES_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(RES_BUILD_BENCH)
+  add_executable(res_bench tools/bench/res_bench.cpp)
+  target_link_libraries(res_bench PRIVATE res_dsp res_fx)
+  res_set_warnings(res_bench)
+  if(RES_BUILD_TESTS)
+    add_test(NAME res_bench_smoke COMMAND res_bench --quick)
+  endif()
 endif()
