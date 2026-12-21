@@ -29,6 +29,11 @@
 //   ceiling_db = -1.0
 //   release_ms = 100.0
 //
+// Value ranges and size limits are in limits.hpp, the same as for Equalizer APO import.
+// A field with the wrong type or a number that isn't finite is reported and not used, and
+// a text field is always one line: line breaks become spaces (in names) or a new entry (in
+// comments and unsupported).
+//
 // The engine never parses this: the tray compiles it into a binary snapshot.
 
 #include <string>
