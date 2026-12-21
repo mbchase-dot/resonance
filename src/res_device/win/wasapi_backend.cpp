@@ -5,12 +5,12 @@
 #include <initguid.h>
 #include <windows.h>
 
+#include <mmdeviceapi.h> // brings in propsys.h; must precede the PKEY headers below
+#include <propkeydef.h>
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
-#include <mmdeviceapi.h>
 #include <mmreg.h>
-#include <propvarutil.h>
 
 #include <atomic>
 #include <mutex>
