@@ -1,0 +1,1 @@
+The system-wide sAPO DLL. Nothing is built here until spike S1 (docs/architecture.md section 10) is approved. Loading it changes system audio and needs admin rights, so it is tested in the Resonance-Test VM first.

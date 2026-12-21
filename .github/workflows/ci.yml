@@ -1,0 +1,36 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  portable-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/check_no_os_headers.py .
+
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cxx: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: cmake --preset linux -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+      - run: cmake --build --preset linux
+      - run: ctest --preset linux
+
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake --preset msvc
+      - run: cmake --build --preset msvc
+      - run: ctest --preset msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: resdev-windows-x64
+          path: build/msvc/src/res_device/Release/resdev.exe

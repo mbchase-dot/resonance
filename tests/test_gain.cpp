@@ -1,0 +1,75 @@
+#include <doctest/doctest.h>
+
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+#include "res/dsp/gain.hpp"
+
+using namespace res::dsp;
+
+namespace {
+struct Buffers {
+    std::vector<double> l, r;
+    std::array<double*, 2> ptrs{};
+    explicit Buffers(std::uint32_t n) : l(n), r(n) {
+        for (std::uint32_t i = 0; i < n; ++i) {
+            l[i] = std::sin(0.01 * i) * 0.5;
+            r[i] = std::cos(0.013 * i) * 0.25;
+        }
+        ptrs = {l.data(), r.data()};
+    }
+    Block block() { return Block(ptrs.data(), 2, static_cast<std::uint32_t>(l.size())); }
+};
+} // namespace
+
+TEST_CASE("Gain at 0 dB is bit-identical (bypass null test)") {
+    GainEffect g;
+    Arena arena(1024);
+    REQUIRE(g.prepare({48000.0, 2, 512}, arena));
+    Buffers a(512), ref(512);
+    auto b = a.block();
+    g.process(b);
+    CHECK(std::memcmp(a.l.data(), ref.l.data(), a.l.size() * sizeof(double)) == 0);
+    CHECK(std::memcmp(a.r.data(), ref.r.data(), a.r.size() * sizeof(double)) == 0);
+}
+
+TEST_CASE("Gain ramps smoothly to -6 dB with no step larger than the ramp increment") {
+    GainEffect g;
+    Arena arena(1024);
+    REQUIRE(g.prepare({48000.0, 2, 4096}, arena));
+    g.set_param(GainEffect::kGainDb, -6.0);
+
+    std::vector<double> ones(4096, 1.0), ones_r(4096, 1.0);
+    std::array<double*, 2> p{ones.data(), ones_r.data()};
+    Block b(p.data(), 2, 4096);
+    g.process(b);
+
+    const double target = db_to_linear(-6.0);
+    CHECK(ones.back() == doctest::Approx(target).epsilon(1e-12));
+    // 20 ms at 48 kHz = 960 frames; each step is (1 - target) / 960.
+    const double max_step = (1.0 - target) / 960.0 + 1e-12;
+    for (std::size_t i = 1; i < ones.size(); ++i) CHECK(std::abs(ones[i] - ones[i - 1]) <= max_step);
+}
+
+TEST_CASE("Gain clamps out-of-range values") {
+    GainEffect g;
+    Arena arena(1024);
+    REQUIRE(g.prepare({48000.0, 1, 64}, arena));
+    g.set_param(GainEffect::kGainDb, 100.0);
+    g.reset();
+    std::vector<double> x(64, 1.0);
+    double* p = x.data();
+    Block b(&p, 1, 64);
+    g.process(b);
+    CHECK(x[0] == doctest::Approx(db_to_linear(24.0)));
+}
+
+TEST_CASE("Arena aligns and refuses overflow") {
+    Arena arena(256);
+    auto* d = arena.allocate<double>(8);
+    REQUIRE(d != nullptr);
+    CHECK(reinterpret_cast<std::uintptr_t>(d) % alignof(double) == 0);
+    CHECK(arena.allocate<double>(1000) == nullptr);
+}
