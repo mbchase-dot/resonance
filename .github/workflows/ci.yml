@@ -27,10 +27,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
       - run: cmake --preset msvc
       - run: cmake --build --preset msvc
       - run: ctest --preset msvc
       - uses: actions/upload-artifact@v4
         with:
           name: resdev-windows-x64
-          path: build/msvc/src/res_device/Release/resdev.exe
+          path: build/msvc/src/res_device/resdev.exe

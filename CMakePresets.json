@@ -1,22 +1,65 @@
 {
   "version": 6,
   "configurePresets": [
-    { "name": "linux", "displayName": "Linux (portable modules + tests)", "generator": "Ninja",
-      "binaryDir": "build/linux", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
-    { "name": "mingw", "displayName": "Windows cross-build from Linux (MinGW-w64)", "generator": "Ninja",
+    {
+      "name": "linux",
+      "displayName": "Linux (portable modules + tests)",
+      "generator": "Ninja",
+      "binaryDir": "build/linux",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "mingw",
+      "displayName": "Windows cross-build from Linux (MinGW-w64)",
+      "generator": "Ninja",
       "binaryDir": "build/mingw",
       "toolchainFile": "${sourceDir}/cmake/mingw-w64.cmake",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "RES_BUILD_TESTS": "OFF" } },
-    { "name": "msvc", "displayName": "Windows (Visual Studio 2022)", "generator": "Visual Studio 17 2022",
-      "binaryDir": "build/msvc", "architecture": "x64" }
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "RES_BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "msvc",
+      "displayName": "Windows MSVC (run from a VS Developer prompt)",
+      "generator": "Ninja",
+      "binaryDir": "build/msvc",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "cl"
+      }
+    }
   ],
   "buildPresets": [
-    { "name": "linux", "configurePreset": "linux" },
-    { "name": "mingw", "configurePreset": "mingw" },
-    { "name": "msvc", "configurePreset": "msvc", "configuration": "Release" }
+    {
+      "name": "linux",
+      "configurePreset": "linux"
+    },
+    {
+      "name": "mingw",
+      "configurePreset": "mingw"
+    },
+    {
+      "name": "msvc",
+      "configurePreset": "msvc"
+    }
   ],
   "testPresets": [
-    { "name": "linux", "configurePreset": "linux", "output": { "outputOnFailure": true } },
-    { "name": "msvc", "configurePreset": "msvc", "configuration": "Release", "output": { "outputOnFailure": true } }
+    {
+      "name": "linux",
+      "configurePreset": "linux",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "msvc",
+      "configurePreset": "msvc",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
   ]
 }

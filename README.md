@@ -15,7 +15,7 @@ Portable modules and tests (Linux or Windows):
 cmake --preset linux && cmake --build --preset linux && ctest --preset linux
 ```
 
-Windows, Visual Studio 2022:
+Windows, MSVC (from a Visual Studio Developer prompt, with Ninja):
 
 ```
 cmake --preset msvc && cmake --build --preset msvc
