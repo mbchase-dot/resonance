@@ -20,12 +20,19 @@
 #endif
 #if defined(__linux__) && defined(__GLIBC__) && !defined(RES_GUARD_SANITIZER)
 #define RES_GUARD_MALLOC 1
+#include <cstdio>
+#include <ctime>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #endif
 
 namespace {
 thread_local int g_depth = 0;
 std::atomic<std::size_t> g_allocs{0};
 std::atomic<std::size_t> g_frees{0};
+std::atomic<std::size_t> g_waits{0};
 
 void count_alloc() noexcept {
     if (g_depth > 0) g_allocs.fetch_add(1, std::memory_order_relaxed);
@@ -105,6 +112,28 @@ void free(void* p) noexcept {
     count_free(p);
     __libc_free(p);
 }
+
+// Calls that may wait. The program's own definition of a libc function is the one everybody
+// calls, libstdc++ included; the next one in line is the real one.
+#define RES_GUARD_WAITS(result, name, params, args)                                           \
+    result name params {                                                                      \
+        if (g_depth > 0) g_waits.fetch_add(1, std::memory_order_relaxed);                     \
+        static const auto real = reinterpret_cast<result(*) params>(dlsym(RTLD_NEXT, #name)); \
+        return real args;                                                                     \
+    }
+RES_GUARD_WAITS(int, pthread_mutex_lock, (pthread_mutex_t * m) noexcept, (m))
+RES_GUARD_WAITS(int, pthread_rwlock_rdlock, (pthread_rwlock_t * m) noexcept, (m))
+RES_GUARD_WAITS(int, pthread_rwlock_wrlock, (pthread_rwlock_t * m) noexcept, (m))
+RES_GUARD_WAITS(int, nanosleep, (const timespec* t, timespec* left), (t, left))
+RES_GUARD_WAITS(int, clock_nanosleep, (clockid_t c, int flags, const timespec* t, timespec* left), (c, flags, t, left))
+RES_GUARD_WAITS(ssize_t, write, (int file, const void* p, std::size_t n), (file, p, n))
+RES_GUARD_WAITS(ssize_t, writev, (int file, const iovec* v, int n), (file, v, n))
+RES_GUARD_WAITS(std::size_t, fwrite, (const void* p, std::size_t size, std::size_t n, FILE* f), (p, size, n, f))
+RES_GUARD_WAITS(int, fputs, (const char* s, FILE* f), (s, f))
+RES_GUARD_WAITS(int, puts, (const char* s), (s))
+RES_GUARD_WAITS(int, putc, (int c, FILE* f), (c, f))
+RES_GUARD_WAITS(int, fputc, (int c, FILE* f), (c, f))
+#undef RES_GUARD_WAITS
 } // extern "C"
 #endif
 
@@ -115,6 +144,8 @@ void reset_rt_allocations() noexcept {
     g_allocs = 0;
     g_frees = 0;
 }
+std::size_t rt_waits() noexcept { return g_waits.load(); }
+void reset_rt_waits() noexcept { g_waits = 0; }
 bool rt_guard_sees_malloc() noexcept {
 #if defined(RES_GUARD_MALLOC)
     return true;

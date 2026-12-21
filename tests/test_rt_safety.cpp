@@ -1,9 +1,19 @@
-// Every processor's process()/set_param() must not allocate (architecture section 3, rule 1).
+// Every processor's process()/set_param() must not allocate or wait (architecture section 3, rule 1).
 #include <doctest/doctest.h>
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "res/dsp/gain.hpp"
@@ -56,7 +66,42 @@ TEST_CASE("Detector also catches the C allocator, on Linux without sanitizers") 
     CHECK(res::test::rt_frees() == 1);
 }
 
-TEST_CASE("EQ, graphic EQ, limiter, graph swap and resampler run allocation-free") {
+TEST_CASE("Detector also catches locks, sleeps and file writes, on Linux without sanitizers") {
+    if (!res::test::rt_guard_sees_malloc()) return;
+    std::mutex mutex;
+    std::shared_mutex shared;
+    std::ofstream file("/dev/null");
+    std::FILE* c_file = std::fopen("/dev/null", "w");
+    REQUIRE(c_file);
+    const std::pair<std::string, std::function<void()>> calls[] = {
+        {"mutex", [&] { std::scoped_lock lock(mutex); }},
+        {"shared mutex, reading", [&] { std::shared_lock lock(shared); }},
+        {"shared mutex, writing", [&] { std::unique_lock lock(shared); }},
+        {"sleep_for", [] { std::this_thread::sleep_for(std::chrono::microseconds(1)); }},
+        {"sleep_until", [] { std::this_thread::sleep_until(std::chrono::steady_clock::now() + std::chrono::microseconds(1)); }},
+        {"ofstream", [&] { file << "x" << std::flush; }},
+        {"cout", [] { std::cout << "  " << std::flush; }},
+        {"cout, one character", [] { std::cout << ' '; }},
+        {"fputc", [&] { std::fputc('x', c_file); }},
+        {"fputs", [&] { std::fputs("xy", c_file); }},
+        {"fwrite", [&] { std::fwrite("x", 1, 1, c_file); }},
+    };
+    for (const auto& [name, call] : calls) {
+        CAPTURE(name);
+        res::test::reset_rt_waits();
+        {
+            res::test::RtScope rt;
+            call();
+        }
+        const std::size_t inside = res::test::rt_waits();
+        call(); // outside: not counted
+        CHECK(inside >= 1);
+        CHECK(res::test::rt_waits() == inside);
+    }
+    std::fclose(c_file);
+}
+
+TEST_CASE("EQ, graphic EQ, limiter, graph swap and resampler run without allocating or waiting") {
     const StreamSpec spec{48000, 2, 512};
     GraphHost host(spec);
     auto g1 = std::make_unique<Graph>();
@@ -78,6 +123,7 @@ TEST_CASE("EQ, graphic EQ, limiter, graph swap and resampler run allocation-free
     std::array<double*, 2> p{l.data(), r.data()};
     using P = ParametricEq;
     res::test::reset_rt_allocations();
+    res::test::reset_rt_waits();
     for (int blk = 0; blk < 200; ++blk) {
         for (std::size_t i = 0; i < 512; ++i) l[i] = r[i] = std::sin(0.01 * double(blk * 512 + int(i)));
         if (blk == 50) REQUIRE(host.submit(g2)); // control thread work, outside the rt scope
@@ -97,10 +143,11 @@ TEST_CASE("EQ, graphic EQ, limiter, graph swap and resampler run allocation-free
     }
     CHECK(res::test::rt_allocations() == 0);
     CHECK(res::test::rt_frees() == 0);
+    CHECK(res::test::rt_waits() == 0);
     CHECK(host.collect() == 1);
 }
 
-TEST_CASE("A swap with warm-up, parameters, replaced graphs and oversized blocks is allocation-free") {
+TEST_CASE("A swap with warm-up, parameters, replaced graphs and oversized blocks neither allocates nor waits") {
     const StreamSpec spec{48000, 2, 128};
     GraphHost host(spec);
     auto build = [&] {
@@ -122,6 +169,7 @@ TEST_CASE("A swap with warm-up, parameters, replaced graphs and oversized blocks
     auto g = build();
     REQUIRE(host.submit(g));
     res::test::reset_rt_allocations();
+    res::test::reset_rt_waits();
     for (int blk = 0; blk < 400; ++blk) {
         if (blk == 20 || blk == 30 || blk == 200) { // the second replaces the first in its warm-up
             g = build();
@@ -140,6 +188,7 @@ TEST_CASE("A swap with warm-up, parameters, replaced graphs and oversized blocks
     }
     CHECK(res::test::rt_allocations() == 0);
     CHECK(res::test::rt_frees() == 0);
+    CHECK(res::test::rt_waits() == 0);
     CHECK_FALSE(host.crossfading());
     CHECK(host.collect() == 3);
 }

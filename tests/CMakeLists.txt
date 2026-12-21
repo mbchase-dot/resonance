@@ -30,7 +30,7 @@ add_executable(res_tests
   harness.cpp
   rt_guard.cpp
 )
-target_link_libraries(res_tests PRIVATE res_dsp res_config res_fx res_spatial res_ipc res_device doctest::doctest)
+target_link_libraries(res_tests PRIVATE res_dsp res_config res_fx res_spatial res_ipc res_device doctest::doctest ${CMAKE_DL_LIBS})
 res_set_warnings(res_tests)
 add_test(NAME res_tests COMMAND res_tests)
 
