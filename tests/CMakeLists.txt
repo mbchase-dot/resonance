@@ -5,6 +5,9 @@ FetchContent_Declare(doctest
   GIT_SHALLOW TRUE
   SYSTEM)
 FetchContent_MakeAvailable(doctest)
+# Third-party headers must not trip our -Werror (e.g. <ciso646> deprecation in newer libstdc++).
+get_target_property(_doctest_inc doctest INTERFACE_INCLUDE_DIRECTORIES)
+set_target_properties(doctest PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_doctest_inc}")
 
 add_executable(res_tests
   test_main.cpp

@@ -9,6 +9,11 @@
 #include <cstdint>
 #include <type_traits>
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324) // padding from alignas(64) is intentional (avoids false sharing)
+#endif
+
 namespace res::dsp {
 
 template <typename T, std::size_t Capacity>
@@ -52,3 +57,7 @@ private:
 };
 
 } // namespace res::dsp
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
