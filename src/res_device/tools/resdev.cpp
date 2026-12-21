@@ -236,7 +236,10 @@ int main(int argc, char** argv) {
     // Unbuffered stdout so output reaches a file or pipe even if the process is killed.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) return usage();
-    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+    // The Sound control panel's policy interface lives in a single-threaded apartment; use one
+    // for the commands that write, multithreaded otherwise.
+    const bool writes = !std::strcmp(argv[1], "setformat") || !std::strcmp(argv[1], "restore");
+    if (FAILED(CoInitializeEx(nullptr, writes ? COINIT_APARTMENTTHREADED : COINIT_MULTITHREADED))) {
         std::fprintf(stderr, "COM initialization failed.\n");
         return 5;
     }

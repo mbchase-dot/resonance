@@ -28,7 +28,22 @@ In the Resonance-Test VM (VirtualBox HD Audio device), as a standard user and th
 4. Record HRESULTs, admin needed or not, and whether `resdev list`'s "engine mix format" follows.
 
 ## Results
-_Pending the VM test._
+
+### Run 1 (2026-12-21, Resonance-Test VM, Win11 Enterprise eval build 26300.10251, VirtualBox HD Audio)
+| | Standard user | Administrator |
+|---|---|---|
+| A. IPolicyConfig | **Crashed** (0xC0000005 access violation inside SetDeviceFormat). Nothing written. | Same crash |
+| B. Property store | Write and restore returned success, **no admin needed** | Same |
+
+Limits of this run: the VM's speakers were already at 44.1 kHz/16-bit, which is what the script set, and the virtual HD Audio device only accepts 44.1 kHz/16-bit in exclusive mode. So "success" for B only proves the write is allowed, not that Windows applies a different format.
+
+Changes after run 1:
+- Method A now checks the interface layout first: it reads the mix format through IPolicyConfig and compares it with the documented IAudioClient value, and refuses to write if they differ. That turns a crash into a clear error.
+- `resdev setformat/restore` use a single-threaded COM apartment (what the Sound control panel uses).
+- The test script takes a target format (default 48 kHz/16-bit) so it differs from the current one.
+
+### Run 2
+_Pending._ If the virtual HD Audio device refuses any other format, the next step is a virtual device with more formats inside the VM (needs a driver install in the VM, so it is asked first).
 
 ## Recommendation (provisional)
 Use **A** behind the `IFormatWriter` interface if it works without admin, with a runtime check that the stored format actually changed and a fallback to opening the Sound control panel with instructions. Keep **B** only if A breaks. Either way the uninstaller restores every format it changed (risk R3, R6).

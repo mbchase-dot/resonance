@@ -111,6 +111,32 @@ private:
                 r.message = "IPolicyConfig unavailable: " + hr_text(hr);
                 return r;
             }
+            // Safety check before calling the setter: the interface is undocumented, and a wrong
+            // vtable layout crashes (seen on Win11 build 26300 in the VM). Read the mix format
+            // through IPolicyConfig and compare it with the documented IAudioClient value. If they
+            // disagree, the layout is not what we think: stop without writing anything.
+            WAVEFORMATEX* policy_mix = nullptr;
+            hr = policy->GetMixFormat(wid.c_str(), &policy_mix);
+            std::optional<PcmFormat> documented_mix;
+            {
+                ComPtr<IAudioClient> client;
+                if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                            reinterpret_cast<void**>(client.put())))) {
+                    WAVEFORMATEX* m = nullptr;
+                    if (SUCCEEDED(client->GetMixFormat(&m))) {
+                        documented_mix = from_waveformat(m);
+                        CoTaskMemFree(m);
+                    }
+                }
+            }
+            const auto policy_mix_fmt = SUCCEEDED(hr) && policy_mix ? from_waveformat(policy_mix) : std::nullopt;
+            if (policy_mix) CoTaskMemFree(policy_mix);
+            if (!policy_mix_fmt || !documented_mix || !(*policy_mix_fmt == *documented_mix)) {
+                r.hresult = FAILED(hr) ? hr : E_UNEXPECTED;
+                r.message = "IPolicyConfig layout check failed (its GetMixFormat disagrees with IAudioClient); "
+                            "not writing. " + hr_text(r.hresult);
+                return r;
+            }
             // Mix format: the engine's 32-bit float at the same rate and channel count.
             PcmFormat mix_fmt = parse(fmt_bytes).value_or(PcmFormat{});
             mix_fmt.container_bits = mix_fmt.valid_bits = 32;
