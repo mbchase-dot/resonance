@@ -5,6 +5,7 @@ add_library(res_dsp STATIC
   src/limiter.cpp
   src/graphic_eq.cpp
   src/dither.cpp
+  src/graph.cpp
 )
 target_include_directories(res_dsp PUBLIC include)
 res_set_warnings(res_dsp)
