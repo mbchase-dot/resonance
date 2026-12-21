@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "harness.hpp"
+#include "res/dsp/denormals.hpp"
 #include "res/dsp/resampler.hpp"
 
 using res::dsp::Resampler;
@@ -68,30 +69,77 @@ TEST_CASE("Resampler: a 1 kHz tone keeps its level and frequency (44.1 -> 48 kHz
     CHECK(std::abs(zc - 1167) <= 2);
 }
 
-TEST_CASE("Resampler: default is 128 taps") {
+TEST_CASE("Resampler: default is 128 taps at the lower rate") {
     Resampler r;
     REQUIRE(r.prepare(44100, 48000, 2));
     CHECK(r.latency_input_frames() == 64);
+    REQUIRE(r.prepare(192000, 48000, 2));
+    CHECK(r.latency_input_frames() == 4 * 64);
+    REQUIRE(r.prepare(384000, 48000, 2));
+    CHECK(r.latency_input_frames() == 8 * 64);
+}
+
+TEST_CASE("Resampler: large down-ratios reject everything that would alias below 20 kHz (F6)") {
+    const std::uint32_t pairs[][2] = {{96000, 48000}, {192000, 48000}, {192000, 44100}, {384000, 48000}, {96000, 44100}};
+    for (const auto& pair : pairs) {
+        const std::uint32_t in = pair[0], out = pair[1];
+        CAPTURE(in);
+        CAPTURE(out);
+        Resampler r;
+        REQUIRE(r.prepare(in, out, 1));
+        // None of the tones may come out at all, so the power of the whole output is the measure.
+        // out - 20 kHz is the lowest that lands below 20 kHz, and where the filter has fallen least.
+        double worst = -400;
+        const double low = out - 20000.0, high = in / 2.0;
+        for (int k = 0; k < 16; ++k) {
+            r.reset();
+            const auto y = resampled_tone(r, in, low * std::pow(high / low, k / 16.0), 0.15);
+            double power = 0;
+            for (double v : y) power += v * v;
+            worst = std::max(worst, 10 * std::log10(2 * power / static_cast<double>(y.size()) + 1e-40));
+        }
+        CAPTURE(worst);
+        CHECK(worst < -120.0);
+        CHECK(worst < -155.0); // measured: -156.4 to -158.7 dB
+        r.reset();
+        CHECK(std::abs(tone_level_db(resampled_tone(r, in, 19000, 0.4), 19000, out)) < 0.001);
+    }
+}
+
+TEST_CASE("Resampler: process() flushes denormals and restores the caller's floating-point state") {
+    using Fp = res::dsp::ScopedFlushDenormals;
+    if (Fp::kFlushBits == 0) return; // unknown CPU
+    Resampler r;
+    REQUIRE(r.prepare(44100, 48000, 1));
+    // What a decaying filter leaves behind: without flushing the sums come out as denormals too.
+    std::vector<double> x(2000, 1e-310), y(r.max_output(x.size()), 1.0);
+    const double* ip = x.data();
+    double* op = y.data();
+    const auto before = Fp::read();
+    const std::size_t n = r.process(&ip, x.size(), &op);
+    CHECK((Fp::read() & Fp::kFlushBits) == (before & Fp::kFlushBits));
+    REQUIRE(n > 2000);
+    CHECK(std::count(y.begin(), y.begin() + static_cast<std::ptrdiff_t>(n), 0.0) == static_cast<std::ptrdiff_t>(n));
 }
 
 TEST_CASE("Resampler: 48 -> 44.1 kHz alias rejection at default quality") {
     // A tone at f above 22.05 kHz must vanish; what is left appears at 44100 - f. Measured there
     // by windowed correlation (harness.hpp), which knows nothing of the filter design. The limits
-    // are the measured values rounded up; numpy with another window gives the same to 0.1 dB.
+    // are the measured values rounded up.
     Resampler r;
     REQUIRE(r.prepare(48000, 44100, 1));
     auto alias = [&](double f) { return tone_level_db(resampled_tone(r, 48000, f), 44100 - f, 44100); };
     CHECK(tone_level_db(resampled_tone(r, 48000, 21100), 21100, 44100) > -20); // the bin does see a real 21.1 kHz tone
     const double at_23k = alias(23000);
     CAPTURE(at_23k);
-    CHECK(at_23k < -152.0); // measured -152.1 dB (the spike's -144 dB, now met)
+    CHECK(at_23k < -156.0); // measured -156.8 dB
     double worst = -400;
     for (double f = 22750; f < 24000; f += 50) worst = std::max(worst, alias(f));
     CAPTURE(worst);
-    CHECK(worst < -144.0); // measured -144.7 dB, at 22.9 kHz
+    CHECK(worst < -150.0); // measured -150.8 dB
     // Still falling just above the new Nyquist frequency; these aliases land above 21.5 kHz.
-    CHECK(alias(22500) < -84.0); // measured -84.3 dB
-    CHECK(alias(22100) < -47.0); // measured -47.4 dB
+    CHECK(alias(22500) < -109.0); // measured -109.8 dB
+    CHECK(alias(22100) < -56.0); // measured -56.1 dB
 
     // All of the residual, not only the expected alias.
     const auto y = resampled_tone(r, 48000, 23000);

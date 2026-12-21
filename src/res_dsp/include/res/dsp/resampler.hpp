@@ -3,11 +3,19 @@
 // Rational ratio L/M (e.g. 44.1 -> 48 kHz = 160/147), Kaiser window, one coefficient table per
 // phase. prepare() allocates; process() does not.
 //
-// Default quality: 128 taps as spike S4 recommends, Kaiser beta 15. Measured 48 -> 44.1 kHz
-// (tests/test_resampler.cpp): a 23 kHz tone aliases at -152 dB, the worst from 22.75 kHz up is
-// -145 dB. The filter is still falling between 22.05 and 22.7 kHz (-47 dB at 22.1, -84 dB at
-// 22.5 kHz), but every alias of 48 -> 44.1 kHz lands above 20 kHz. Flat to 19 kHz, -0.15 dB at
-// 20 kHz. (With the spike's beta 14 the 23 kHz alias is -139 dB, not the -144 dB it reported.)
+// Default quality: 128 taps as spike S4 recommends, Kaiser beta 15.5. The 128 is the length in
+// samples of the lower rate: going down by M/L the filter has M/L times as many taps in input
+// samples, because its cutoff is that much lower. Its shape in Hz, and its delay of 1.3 to 1.5 ms,
+// are then the same for every ratio.
+//
+// Measured (tests/test_resampler.cpp): whatever a tone above the new Nyquist frequency leaves
+// below 20 kHz is at -153 dB or less for 384, 192, 176.4, 96 and 88.2 kHz to 48 and to 44.1 kHz.
+// (From 48 to 44.1 kHz nothing lands there.) Aliases of the first 700 Hz above it are stronger,
+// because the filter is still falling there, but they land above 20 kHz (48 -> 44.1 kHz: -56 dB
+// from 22.1, -109 dB from 22.5 kHz). Flat to 19 kHz, -0.1 dB at 20 kHz.
+//
+// CPU, x86-64 with SSE2, 10 ms of stereo: 20 us for 44.1 <-> 48 kHz, 48 us for 96 -> 48, 75 us
+// for 192 -> 48 or 44.1, 140 us for 384 -> 48 kHz (1.4 % of a core).
 
 #include <cstddef>
 #include <cstdint>
@@ -18,8 +26,8 @@ namespace res::dsp {
 class Resampler {
 public:
     struct Quality {
-        int taps_per_phase = 128; // filter length in input samples (8 .. 4096)
-        double kaiser_beta = 15.0; // 0 .. 40
+        int taps_per_phase = 128;  // filter length in samples of the lower rate (8 .. 4096)
+        double kaiser_beta = 15.5; // 0 .. 40
         double passband = 0.95;    // cutoff as a fraction of the lower Nyquist, 0 < p <= 1
     };
 

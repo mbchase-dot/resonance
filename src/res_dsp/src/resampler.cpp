@@ -1,6 +1,7 @@
 #include "res/dsp/resampler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 #include <numeric>
@@ -11,6 +12,8 @@
 namespace res::dsp {
 
 namespace {
+constexpr std::size_t kLanes = 8;
+
 double bessel_i0(double x) {
     double sum = 1.0, term = 1.0;
     for (int k = 1; k < 50; ++k) {
@@ -35,7 +38,10 @@ bool Resampler::prepare(std::uint32_t in_rate, std::uint32_t out_rate, std::uint
     L_ = out_rate / g;
     M_ = in_rate / g;
     channels_ = channels;
-    const int taps = std::max(8, q.taps_per_phase);
+    // The filter's length is set at the lower of the two rates, so that going down it spans as
+    // many output samples as it spans input samples going up. In whole groups of kLanes.
+    const std::uint64_t scaled = static_cast<std::uint64_t>(std::max(8, q.taps_per_phase)) * std::max(L_, M_);
+    const int taps = static_cast<int>((scaled + L_ * kLanes - 1) / (L_ * kLanes) * kLanes);
 
     // Prototype low-pass at the upsampled rate (in_rate * L), cutoff at passband * lower Nyquist.
     const std::size_t n = static_cast<std::size_t>(taps) * L_;
@@ -90,9 +96,11 @@ std::size_t Resampler::process(const double* const* in, std::size_t in_frames, d
             const double* coef = table_.data() + phase_acc_ * taps;
             for (std::uint32_t c = 0; c < channels_; ++c) {
                 const double* h = history_.data() + static_cast<std::size_t>(c) * 2 * taps + hist_pos_;
-                double acc = 0.0;
-                for (std::size_t k = 0; k < taps; ++k) acc += coef[k] * h[k];
-                out[c][produced] = acc;
+                // Independent sums, so the compiler can use vector instructions.
+                std::array<double, kLanes> acc{};
+                for (std::size_t k = 0; k < taps; k += kLanes)
+                    for (std::size_t j = 0; j < kLanes; ++j) acc[j] += coef[k + j] * h[k + j];
+                out[c][produced] = std::accumulate(acc.begin(), acc.end(), 0.0);
             }
             ++produced;
             phase_acc_ += M_;
