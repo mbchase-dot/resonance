@@ -15,6 +15,7 @@ add_executable(res_tests
   test_gain.cpp
   test_formats.cpp
   test_device_mock.cpp
+  test_eq.cpp
 )
 target_link_libraries(res_tests PRIVATE res_dsp res_fx res_spatial res_ipc res_device doctest::doctest)
 res_set_warnings(res_tests)
