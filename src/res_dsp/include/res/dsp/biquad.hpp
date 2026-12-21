@@ -48,7 +48,8 @@ struct FilterSpec {
     FilterType type = FilterType::Peak;
     double freq_hz = 1000.0;
     double gain_db = 0.0;   // Peak and shelves only
-    double q = 0.7071;      // Peak, Notch, BandPass, AllPass bandwidth; shelf slope (S); ignored by pass filters
+    double q = 0.7071;      // Peak, Notch, BandPass, AllPass bandwidth; shelf slope S (0.05..50);
+                            // LowPass/HighPass resonance at 12 dB/oct only (0.7071 = Butterworth)
     int slope_db = 12;      // LowPass/HighPass: 6, 12, 18, 24, 30, 36, 42 or 48
 };
 

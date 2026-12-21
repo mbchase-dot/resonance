@@ -1,3 +1,7 @@
-# Profiles, TOML schema, Equalizer APO / AutoEQ import (UI-2, M2). Interface-only for now.
-add_library(res_config INTERFACE)
-target_include_directories(res_config INTERFACE include)
+# Profiles and Equalizer APO / AutoEQ import/export (UI-2). Portable: no OS headers.
+add_library(res_config STATIC
+  src/eq_profile.cpp
+)
+target_include_directories(res_config PUBLIC include)
+target_link_libraries(res_config PUBLIC res_dsp)
+res_set_warnings(res_config)

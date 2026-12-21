@@ -23,6 +23,13 @@ BiquadCoeffs first_order_hp(double w0) noexcept {
     return normalise(1.0, -1.0, 0.0, k + 1.0, k - 1.0, 0.0);
 }
 
+// RBJ shelf alpha from slope S. S is clamped to [0.05, 50] and the square root's
+// argument to >= 0 (large S with large gain has no real solution).
+double shelf_alpha(double sw, double A, double s) noexcept {
+    s = std::clamp(s, 0.05, 50.0);
+    return sw / 2.0 * std::sqrt(std::max((A + 1 / A) * (1 / s - 1) + 2, 0.0));
+}
+
 BiquadCoeffs rbj(FilterType t, double w0, double q, double gain_db) noexcept {
     const double cw = std::cos(w0), sw = std::sin(w0);
     const double alpha = sw / (2.0 * q);
@@ -31,17 +38,16 @@ BiquadCoeffs rbj(FilterType t, double w0, double q, double gain_db) noexcept {
     case FilterType::Peak:
         return normalise(1 + alpha * A, -2 * cw, 1 - alpha * A, 1 + alpha / A, -2 * cw, 1 - alpha / A);
     case FilterType::LowShelf: {
-        // q is the shelf slope S (1 = steepest without overshoot).
-        const double s = std::clamp(q, 0.1, 1.0);
-        const double al = sw / 2.0 * std::sqrt((A + 1 / A) * (1 / s - 1) + 2);
+        // q is the shelf slope S (1 = steepest without overshoot; above 1 the shelf
+        // overshoots, which imported "LSC ... Q" filters need).
+        const double al = shelf_alpha(sw, A, q);
         const double t2 = 2 * std::sqrt(A) * al;
         return normalise(A * ((A + 1) - (A - 1) * cw + t2), 2 * A * ((A - 1) - (A + 1) * cw),
                          A * ((A + 1) - (A - 1) * cw - t2), (A + 1) + (A - 1) * cw + t2,
                          -2 * ((A - 1) + (A + 1) * cw), (A + 1) + (A - 1) * cw - t2);
     }
     case FilterType::HighShelf: {
-        const double s = std::clamp(q, 0.1, 1.0);
-        const double al = sw / 2.0 * std::sqrt((A + 1 / A) * (1 / s - 1) + 2);
+        const double al = shelf_alpha(sw, A, q);
         const double t2 = 2 * std::sqrt(A) * al;
         return normalise(A * ((A + 1) + (A - 1) * cw + t2), -2 * A * ((A - 1) + (A + 1) * cw),
                          A * ((A + 1) + (A - 1) * cw - t2), (A + 1) - (A - 1) * cw + t2,
@@ -86,6 +92,12 @@ SectionSet design(const FilterSpec& spec, double sample_rate) noexcept {
         // Butterworth: pole pair k has Q = 1 / (2 cos(theta_k)), theta_k measured from the
         // negative real axis: (2k+1) pi / (2n) for even n, (k+1) pi / n for odd n (the odd
         // order's remaining real pole is the first-order section below).
+        // At 12 dB/oct the single section uses spec.q (0.7071 = Butterworth), so resonant
+        // "LPQ/HPQ" filters from Equalizer APO files are exact. Steeper slopes are Butterworth.
+        if (order == 2) {
+            out.sections[static_cast<std::size_t>(out.count++)] = rbj(spec.type, w0, q, 0.0);
+            return out;
+        }
         for (int k = 0; k < order / 2; ++k) {
             const double theta = (order % 2 == 0) ? (2.0 * k + 1.0) * kPi / (2.0 * order) : (k + 1.0) * kPi / order;
             out.sections[static_cast<std::size_t>(out.count++)] = rbj(spec.type, w0, 1.0 / (2.0 * std::cos(theta)), 0.0);

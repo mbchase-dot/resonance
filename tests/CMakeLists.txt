@@ -21,9 +21,10 @@ add_executable(res_tests
   test_graph.cpp
   test_resampler.cpp
   test_rt_safety.cpp
+  test_eq_import.cpp
   rt_guard.cpp
 )
-target_link_libraries(res_tests PRIVATE res_dsp res_fx res_spatial res_ipc res_device doctest::doctest)
+target_link_libraries(res_tests PRIVATE res_dsp res_config res_fx res_spatial res_ipc res_device doctest::doctest)
 res_set_warnings(res_tests)
 add_test(NAME res_tests COMMAND res_tests)
 
