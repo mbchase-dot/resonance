@@ -22,7 +22,7 @@ bool iequals(std::string_view a, std::string_view b) noexcept;      // ASCII onl
 // doesn't start with valid UTF-8 (overlong forms and surrogates are invalid).
 std::size_t decode_utf8(std::string_view s, char32_t& cp) noexcept;
 void append_utf8(std::string& out, char32_t cp);
-bool is_valid_utf8(std::string_view s) noexcept;
+std::size_t valid_utf8_length(std::string_view s) noexcept;       // up to the first invalid byte
 
 // One line of valid UTF-8, at most max_bytes: control characters and line breaks become
 // spaces, invalid bytes become U+FFFD. Tabs stay.

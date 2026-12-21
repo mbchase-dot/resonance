@@ -20,7 +20,8 @@ struct TypeInfo {
     const char* token;
     FilterType type;
 };
-// Equalizer APO's filter names (case-sensitive there; we accept any case on import).
+// Equalizer APO's filter names. Any case is accepted in a profile; in Equalizer APO text only
+// this one is (see parse_filter).
 constexpr TypeInfo kTypes[] = {
     {"PK", FilterType::Peak},       {"PEQ", FilterType::Peak},      {"Modal", FilterType::Peak},
     {"LP", FilterType::LowPass},    {"LPQ", FilterType::LowPass},   {"HP", FilterType::HighPass},
@@ -28,6 +29,15 @@ constexpr TypeInfo kTypes[] = {
     {"HS", FilterType::HighShelf},  {"LSC", FilterType::LowShelf},  {"HSC", FilterType::HighShelf},
     {"NO", FilterType::Notch},      {"AP", FilterType::AllPass},
 };
+
+// Its commands. Like the names above and the words in a filter line, it knows them only in this
+// mix of capital and small letters: its source compares with == and with case-sensitive regular
+// expressions (FilterEngine.cpp, BiQuadFilterFactory.cpp).
+constexpr std::string_view kCommands[] = {
+    "Device", "If",    "ElseIf", "Else", "EndIf",       "Eval",      "Include",   "Stage",
+    "Channel", "Preamp", "Delay", "Copy", "Convolution", "GraphicEQ", "VSTPlugin", "LoudnessCorrection",
+};
+constexpr std::string_view kFilterCommand = "Filter"; // anything may follow: "Filter 1"
 
 constexpr double kDefaultShelfSlopeDb = 10.8; // Equalizer APO's shelf when no width is given (S = 0.9)
 constexpr std::string_view kNbsp = "\xC2\xA0"; // no-break space, a thousands separator in some locales
@@ -63,12 +73,17 @@ public:
         while (n < s_.size() && ((s_[n] >= 'a' && s_[n] <= 'z') || (s_[n] >= 'A' && s_[n] <= 'Z'))) ++n;
         return take(n);
     }
-    // Skips `text` (any case) if it comes next.
+    // Skips `text` if it comes next.
     bool accept(std::string_view text) {
         skip_space();
-        if (!iequals(s_.substr(0, text.size()), text)) return false;
+        if (s_.substr(0, text.size()) != text) return false;
         s_.remove_prefix(text.size());
         return true;
+    }
+    // The same with any mix of capital and small letters. Returns the text as written there.
+    std::string_view accept_any_case(std::string_view text) {
+        skip_space();
+        return iequals(s_.substr(0, text.size()), text) ? take(text.size()) : std::string_view{};
     }
     // Everything up to the next space.
     std::string_view token() {
@@ -77,8 +92,12 @@ public:
         while (n < s_.size() && s_[n] != ' ' && s_[n] != '\t') ++n;
         return take(n);
     }
-    // Next token, without moving past it.
+    // Next token, without moving past it. Not for use in a loop that takes less than a token.
     std::string_view peek() const { return Scanner(*this).token(); }
+    // What was read since `earlier`, a copy made then.
+    std::string_view since(const Scanner& earlier) const {
+        return trim(earlier.s_.substr(0, earlier.s_.size() - s_.size()));
+    }
 
     // A decimal number with a point or a comma. Moves only on success.
     std::optional<double> number() { return read_number(nullptr); }
@@ -151,10 +170,25 @@ private:
 struct FilterLine {
     EqBand band;
     bool empty_slot = false;         // "ON None" / "OFF None": Room EQ Wizard's unused filters
-    bool thousands = false;          // the frequency was read with a thousands separator
+    std::string thousands;           // a note, if the frequency was read with a thousands separator
     std::string problem;             // not empty: the line can't be used
     std::vector<std::string> notes;  // used, but the user should know this
 };
+
+// A frequency for Equalizer APO. It reads "100.125 Hz" as 100125 Hz (see Scanner::frequency); a
+// fourth decimal avoids that.
+std::string frequency_text(double hz) {
+    std::string text = number_text(hz);
+    if (text.size() >= 5 && text[text.size() - 4] == '.') text += '0';
+    return text;
+}
+
+// "Fc 8.000 Hz": what Equalizer APO makes of it, and how to write the other thing it could mean.
+std::string thousands_note(std::string_view written, double hz) {
+    return "Equalizer APO reads " + quoted("Fc " + std::string(written) + " Hz") + " as " + number_text(hz) +
+           " Hz, because three digits after the point or comma are thousands; for " + number_text(hz / 1000.0) + " Hz write 'Fc " +
+           frequency_text(hz / 1000.0) + " Hz'";
+}
 
 // Where the engine can't follow a filter at the lowest usual sample rate. Import is the
 // moment to say so: the file may sound different from what it did in Equalizer APO.
@@ -169,8 +203,13 @@ void note_engine_limits(const EqBand& b, std::vector<std::string>& notes) {
 }
 
 // Parses the parameters of a "Filter" command. Like Equalizer APO, takes the parameters in
-// any order and the first of each. Unlike it, a parameter that is there but can't be read
-// makes the whole line unusable: falling back to a default would change the sound.
+// any order and the first of each, and doesn't see a word that isn't written with the right
+// capitals. Unlike it, a parameter that is there but can't be read makes the whole line
+// unusable: falling back to a default would change the sound.
+//
+// Every round of a loop in here moves past the text it looked at, so the time only grows with
+// the length of the line. A line can repeat a parameter thousands of times: notes about that
+// are made once.
 FilterLine parse_filter(std::string_view params) {
     FilterLine out;
     EqBand& b = out.band;
@@ -179,97 +218,157 @@ FilterLine parse_filter(std::string_view params) {
         out.problem = std::move(why);
         return out;
     };
+    const auto wrong_capitals = [&](std::string_view written, std::string_view right) {
+        return fail("not applied, Equalizer APO ignores it because of capital and small letters: write " + quoted(right) + ", not " +
+                    quoted(written));
+    };
 
     const std::string_view state = in.word();
-    if (!iequals(state, "on") && !iequals(state, "off")) return fail("expected ON or OFF after 'Filter'");
-    b.enabled = iequals(state, "on");
+    if (!iequals(state, "ON") && !iequals(state, "OFF")) return fail("expected ON or OFF after 'Filter'");
+    b.enabled = iequals(state, "ON");
     const std::string_view next = in.peek();
     const std::string_view name = in.word();
-    if (iequals(name, "none")) {
+    if (iequals(name, "None")) {
         out.empty_slot = true;
         return out;
     }
-    if (iequals(name, "iir")) return fail("filters given as coefficients (IIR) are not supported");
+    if (state != "ON" && state != "OFF") return wrong_capitals(state, b.enabled ? "ON" : "OFF");
+    if (iequals(name, "IIR")) return fail("filters given as coefficients (IIR) are not supported");
     if (!filter_type_from_token(name, b.type, b.type_token))
         return fail("filter type " + quoted(name.empty() ? next : name) + " is not supported");
+    if (name != b.type_token) return wrong_capitals(name, b.type_token);
     const bool shelf = is_shelf(b.type);
 
-    std::optional<double> freq, gain, q, bandwidth, slope;
-    // Stores a parameter the first time; later ones are only mentioned.
-    const auto store = [&](std::optional<double>& to, double v, const char* what) {
-        if (to) out.notes.push_back(std::string("a second ") + what + " was ignored, the first one counts");
-        else to = v;
+    struct Parameter {
+        const char* what;
+        std::optional<double> value = {};  // the first one
+        bool repeated = false;
+        std::string_view written = {};     // a word of it with the wrong capitals, so it doesn't count
+        std::string_view right = {};       // and how it should be
+    };
+    Parameter freq{"frequency"}, gain{"gain"}, q{"Q"}, bandwidth{"bandwidth"}, slope{"slope"};
+
+    const auto bad = [&](const Parameter& p) {
+        return fail(std::string("the ") + p.what + " " + quoted(in.peek()) + " is not a number");
+    };
+    // Skips one of the words in a parameter. With the wrong capitals the parameter won't count.
+    // Returns false if something else comes next.
+    const auto accept_word = [&](Parameter& p, std::string_view right, bool& counts) {
+        if (in.accept(right)) return true;
+        const std::string_view written = in.accept_any_case(right);
+        if (written.empty()) return false;
+        if (p.written.empty()) { p.written = written; p.right = right; }
+        counts = false;
+        return true;
+    };
+    const auto store = [](Parameter& p, double v) {
+        if (p.value) p.repeated = true;
+        else p.value = v;
     };
 
-    const auto bad = [&](const char* what) {
-        return fail(std::string("the ") + what + " " + quoted(in.peek()) + " is not a number");
-    };
     if (const auto v = in.number()) {
-        if (!in.accept("dB")) return fail("expected dB after the shelf slope");
-        slope = *v;
+        bool counts = true;
+        if (!accept_word(slope, "dB", counts)) return fail("expected dB after the shelf slope");
+        if (counts) store(slope, *v);
     } else if (shelf && !in.at_end()) {
         const std::string_view key = Scanner(in).word();
-        if (!iequals(key, "Fc") && !iequals(key, "Gain") && !iequals(key, "Q") && !iequals(key, "BW")) return bad("slope");
+        if (!iequals(key, "Fc") && !iequals(key, "Gain") && !iequals(key, "Q") && !iequals(key, "BW")) return bad(slope);
     }
     std::string_view ignored;
+    std::string_view freq_text; // as written, if it has a thousands separator
     while (!in.at_end()) {
-        const std::string_view here = in.peek();
-        if (iequals(here, "T60")) { // Modal filters: a note about the room, not a filter setting
-            in.accept("T60");
-            in.accept("target");
-            if (in.number()) in.accept("ms");
-            continue;
-        }
+        const Scanner here = in;
         const std::string_view key = in.word();
-        if (iequals(key, "Fc")) {
-            const auto v = in.frequency(out.thousands);
-            if (!v) return bad("frequency");
-            if (!in.accept("H") || !in.accept("z")) return fail("expected Hz after the frequency");
-            store(freq, *v, "frequency");
-        } else if (iequals(key, "Gain")) {
+        bool counts = true;
+        const auto is = [&](Parameter& p, std::string_view right) {
+            if (!iequals(key, right)) return false;
+            in = here;
+            return accept_word(p, right, counts);
+        };
+        if (is(freq, "Fc")) {
+            bool thousands = false;
+            const Scanner before = in;
+            const auto v = in.frequency(thousands);
+            if (!v) return bad(freq);
+            const std::string_view written = in.since(before);
+            const Scanner unit = in;
+            if (!in.accept("H") || !in.accept("z")) { // "H z" is fine too
+                in = unit;
+                if (!accept_word(freq, "Hz", counts)) return fail("expected Hz after the frequency");
+            }
+            if (!counts) continue;
+            if (!freq.value && thousands) freq_text = written;
+            store(freq, *v);
+        } else if (is(gain, "Gain")) {
             const auto v = in.number();
-            if (!v) return bad("gain");
-            if (!in.accept("dB")) return fail("expected dB after the gain");
-            store(gain, *v, "gain");
-        } else if (iequals(key, "Q")) {
+            if (!v) return bad(gain);
+            if (!accept_word(gain, "dB", counts)) return fail("expected dB after the gain");
+            if (counts) store(gain, *v);
+        } else if (is(q, "Q")) {
             const auto v = in.number();
-            if (!v) return bad("Q");
-            store(q, *v, "Q");
-        } else if (iequals(key, "BW")) {
-            if (!in.accept("Oct")) return fail("expected Oct after BW");
+            if (!v) return bad(q);
+            if (counts) store(q, *v);
+        } else if (is(bandwidth, "BW")) {
+            if (!accept_word(bandwidth, "Oct", counts)) return fail("expected Oct after BW");
             const auto v = in.number();
-            if (!v) return bad("bandwidth");
-            store(bandwidth, *v, "bandwidth");
+            if (!v) return bad(bandwidth);
+            if (counts) store(bandwidth, *v);
         } else {
-            if (key.size() < here.size()) in.token(); // the rest of this word
-            if (ignored.empty()) ignored = here;
+            in = here;
+            const std::string_view word = in.token();
+            if (iequals(word, "T60")) { // Modal filters: a note about the room, not a filter setting
+                in.accept_any_case("target");
+                if (in.number()) in.accept_any_case("ms");
+            } else if (ignored.empty()) {
+                ignored = word;
+            }
         }
     }
-    if (!freq) return fail("it has no frequency");
-    b.freq_hz = *freq;
+    if (!freq.value) return freq.written.empty() ? fail("it has no frequency") : wrong_capitals(freq.written, freq.right);
+    b.freq_hz = *freq.value;
     if (has_gain(b.type)) {
-        if (!gain) return fail("it has no gain");
-        b.gain_db = *gain;
-    } else if (gain && *gain != 0.0) {
+        if (!gain.value) return gain.written.empty() ? fail("it has no gain") : wrong_capitals(gain.written, gain.right);
+        b.gain_db = *gain.value;
+    } else if (gain.value && *gain.value != 0.0) {
         out.notes.push_back("the gain was ignored, " + b.type_token + " filters have none");
     }
 
     // Equalizer APO: a bandwidth counts before a Q, and on a shelf a slope does.
     b.width_kind = WidthKind::Default;
     b.width = 0.0;
-    if (q) { b.width_kind = WidthKind::Q; b.width = *q; }
-    if (shelf && slope) { b.width_kind = WidthKind::ShelfSlopeDb; b.width = *slope; }
-    if (!shelf && bandwidth) { b.width_kind = WidthKind::BandwidthOct; b.width = *bandwidth; }
-    if (shelf && bandwidth) out.notes.push_back("the bandwidth was ignored, shelves have none");
-    if (!shelf && slope) out.notes.push_back("the slope was ignored, only shelves have one");
-    if (q && b.width_kind != WidthKind::Q)
+    if (q.value) { b.width_kind = WidthKind::Q; b.width = *q.value; }
+    if (shelf && slope.value) { b.width_kind = WidthKind::ShelfSlopeDb; b.width = *slope.value; }
+    if (!shelf && bandwidth.value) { b.width_kind = WidthKind::BandwidthOct; b.width = *bandwidth.value; }
+    if (b.width_kind == WidthKind::Default && (b.type == FilterType::Peak || b.type == FilterType::AllPass))
+        for (const Parameter* p : {&q, &bandwidth})
+            if (!p->written.empty()) return wrong_capitals(p->written, p->right);
+    if (shelf && bandwidth.value) out.notes.push_back("the bandwidth was ignored, shelves have none");
+    if (!shelf && slope.value) out.notes.push_back("the slope was ignored, only shelves have one");
+    if (q.value && b.width_kind != WidthKind::Q)
         out.notes.push_back(std::string("the Q was ignored, the ") + (shelf ? "slope" : "bandwidth") + " counts");
     // LS/HS without the C suffix and with an explicit width: the frequency is the shelf's
     // corner (Behringer DCX2496 convention), not its centre.
     b.corner_freq = shelf && b.width_kind != WidthKind::Default && b.type_token.back() != 'C';
 
+    for (const Parameter* p : {&freq, &gain, &q, &bandwidth, &slope}) {
+        if (p->repeated) out.notes.push_back(std::string("a second ") + p->what + " was ignored, the first one counts");
+        if (!p->written.empty())
+            out.notes.push_back(std::string("a ") + p->what + " was ignored, as in Equalizer APO, because of capital and small letters: write " +
+                                quoted(p->right) + ", not " + quoted(p->written));
+    }
     if (!ignored.empty()) out.notes.push_back(quoted(ignored) + " was not understood and was ignored");
-    if (check_band(b, out.problem, out.notes)) note_engine_limits(b, out.notes);
+    if (!freq_text.empty()) out.thousands = thousands_note(freq_text, b.freq_hz);
+
+    EqBand other_reading = b;
+    other_reading.freq_hz /= 1000.0;
+    if (check_band(b, out.problem, out.notes)) {
+        note_engine_limits(b, out.notes);
+    } else if (!out.thousands.empty()) {
+        // If the thousands made it unusable, that is what the user needs to know.
+        std::string problem;
+        std::vector<std::string> notes;
+        if (b.freq_hz > limits::kFreqMaxHz || check_band(other_reading, problem, notes)) out.problem += ". " + out.thousands;
+    }
     return out;
 }
 
@@ -299,15 +398,23 @@ std::optional<ChannelTarget> parse_channels(std::string_view params) {
     return std::nullopt;
 }
 
-// True if one of the patterns in "Device: a; b; ..." is "all", which matches every device.
-bool matches_every_device(std::string_view patterns) {
+// The patterns in "Device: a; b; ...": Equalizer APO applies the lines below if one matches.
+enum class DevicePatterns : std::uint8_t {
+    None,         // "Device:" or "Device: ;": no device matches
+    EveryDevice,  // one of them is "all"
+    Some,
+};
+DevicePatterns read_device(std::string_view patterns) {
+    auto found = DevicePatterns::None;
     while (!patterns.empty()) {
         const auto semi = patterns.find(';');
-        if (iequals(trim(patterns.substr(0, semi)), "all")) return true;
+        const std::string_view one = trim(patterns.substr(0, semi));
+        if (iequals(one, "all")) return DevicePatterns::EveryDevice;
+        if (!one.empty()) found = DevicePatterns::Some;
         if (semi == std::string_view::npos) break;
         patterns.remove_prefix(semi + 1);
     }
-    return false;
+    return found;
 }
 
 // The header Room EQ Wizard writes above its filters. It says nothing about the sound.
@@ -366,14 +473,23 @@ const char* control_problem(std::string_view line) {
     return nullptr;
 }
 
+// The command that `name` would be if capital and small letters were the same, if it isn't
+// written right. Otherwise nothing.
+std::string_view miswritten_command(std::string_view name) {
+    for (const auto c : kCommands)
+        if (iequals(name, c)) return name == c ? std::string_view{} : c;
+    const auto start = name.substr(0, kFilterCommand.size());
+    return iequals(start, kFilterCommand) && start != kFilterCommand ? kFilterCommand : std::string_view{};
+}
+
 // Why a command that Equalizer APO knows and we don't matters to the user.
-std::string unsupported_command(std::string_view cmd, std::string_view name, std::string_view params) {
-    if (cmd == "include") return "the included file " + quoted(params) + " was not read; import it separately";
-    if (cmd == "graphiceq") return "GraphicEQ curves are not supported; AutoEQ also offers a ParametricEQ.txt";
-    if (cmd == "convolution") return "Convolution with " + quoted(params) + " is not supported";
-    if (cmd == "copy") return "Copy (channel mixing) is not supported";
-    if (cmd == "delay") return "Delay is not supported";
-    if (cmd == "eval") return "Eval (variables and formulas) is not supported";
+std::string unsupported_command(std::string_view name, std::string_view params) {
+    if (name == "Include") return "the included file " + quoted(params) + " was not read; import it separately";
+    if (name == "GraphicEQ") return "GraphicEQ curves are not supported; AutoEQ also offers a ParametricEQ.txt";
+    if (name == "Convolution") return "Convolution with " + quoted(params) + " is not supported";
+    if (name == "Copy") return "Copy (channel mixing) is not supported";
+    if (name == "Delay") return "Delay is not supported";
+    if (name == "Eval") return "Eval (variables and formulas) is not supported";
     return "the command " + quoted(name) + " is not supported";
 }
 
@@ -424,7 +540,7 @@ ImportResult import_equalizer_apo(std::string_view text) {
     // What the lines being read apply to.
     std::optional<ChannelTarget> channels = ChannelTarget::All; // nothing: a set we don't support
     std::string device;      // the first Device pattern; a second one is not imported
-    bool device_on = true;   // false below a second device's line
+    const char* not_this_device = nullptr; // set below a second device's line: why nothing applies there
     bool playback = true;    // false below "Stage: capture"
     std::size_t if_depth = 0;
 
@@ -440,7 +556,7 @@ ImportResult import_equalizer_apo(std::string_view text) {
         std::string_view line = trim(raw);
         if (line.empty()) continue;
         std::string recoded;
-        if (!is_valid_utf8(line)) {
+        if (valid_utf8_length(line) < line.size()) {
             not_utf8.add(line_no);
             recoded = from_latin1(line);
             line = recoded;
@@ -457,45 +573,56 @@ ImportResult import_equalizer_apo(std::string_view text) {
         if (colon == std::string_view::npos) { keep(line, "this is not a command"); continue; }
         const std::string_view name = trim(line.substr(0, colon));
         const std::string_view params = trim(line.substr(colon + 1));
-        const std::string cmd = lower(name);
 
         // Device goes before If, If before the rest: Equalizer APO's own order.
-        if (cmd == "device") {
-            if (matches_every_device(params)) { device_on = true; continue; }
+        if (name == "Device") {
+            const auto patterns = read_device(params);
+            not_this_device = nullptr;
+            if (patterns == DevicePatterns::EveryDevice) continue;
+            if (patterns == DevicePatterns::None) {
+                not_this_device = "not applied, the Device line above it names no device";
+                keep(line, "without a name this matches no device in Equalizer APO; the lines below are not applied (write 'Device: all' for every device)");
+                continue;
+            }
             const std::string wanted = lower(params);
             if (device.empty()) device = wanted;
-            device_on = wanted == device;
-            keep(line, device_on ? "in Equalizer APO the lines below apply to this device only; here they apply to the whole profile"
-                                 : "only the first device's settings are imported; the lines below are not applied");
+            if (wanted != device) not_this_device = "not applied, it is for another device";
+            keep(line, not_this_device ? "only the first device's settings are imported; the lines below are not applied"
+                                       : "in Equalizer APO the lines below apply to this device only; here they apply to the whole profile");
             continue;
         }
-        if (!device_on) { keep(line, "not applied, it is for another device"); continue; }
-        if (cmd == "if") { ++if_depth; keep(line, "conditions are not supported; nothing up to EndIf is applied"); continue; }
-        if (cmd == "elseif" || cmd == "else" || cmd == "endif") {
+        if (not_this_device) { keep(line, not_this_device); continue; }
+        if (name == "If") { ++if_depth; keep(line, "conditions are not supported; nothing up to EndIf is applied"); continue; }
+        if (name == "ElseIf" || name == "Else" || name == "EndIf") {
             keep(line, if_depth > 0 ? "conditions are not supported" : quoted(name) + " without an If before it");
-            if (cmd == "endif" && if_depth > 0) --if_depth;
+            if (name == "EndIf" && if_depth > 0) --if_depth;
             continue;
         }
         if (if_depth > 0) { keep(line, "not applied, it is inside an If"); continue; }
-        if (cmd != "eval" && params.find('`') != std::string_view::npos) {
+        if (const auto right = miswritten_command(name); !right.empty()) {
+            keep(line, "not applied, Equalizer APO ignores it because of capital and small letters: write " + quoted(right) + ", not " +
+                           quoted(name.substr(0, right.size())));
+            continue;
+        }
+        if (name != "Eval" && params.find('`') != std::string_view::npos) {
             keep(line, "not applied, formulas between ` marks are not supported");
             continue;
         }
 
-        if (cmd == "stage") {
+        if (name == "Stage") {
             const std::string stages = lower(params);
             playback = stages.find("mix") != std::string::npos; // pre-mix, post-mix: both are playback
             keep(line, playback ? "stages are not supported; the lines below apply to playback"
                                 : "the lines below are for recording devices and are not applied");
             continue;
         }
-        if (cmd == "channel") {
+        if (name == "Channel") {
             channels = parse_channels(params);
             if (!channels) keep(line, "only the left and right channels are supported, not " + quoted(params) + "; its filters are not applied");
             continue;
         }
-        const bool is_preamp = cmd == "preamp", is_filter = cmd.rfind("filter", 0) == 0;
-        if (!is_preamp && !is_filter) { keep(line, unsupported_command(cmd, name, params)); continue; }
+        const bool is_preamp = name == "Preamp", is_filter = name.substr(0, kFilterCommand.size()) == kFilterCommand;
+        if (!is_preamp && !is_filter) { keep(line, unsupported_command(name, params)); continue; }
         if (!playback) { keep(line, "not applied, it is for recording devices"); continue; }
 
         if (is_preamp) {
@@ -503,10 +630,12 @@ ImportResult import_equalizer_apo(std::string_view text) {
             const auto v = in.number(); // like Equalizer APO, "dB" may be missing
             if (!v) { keep(line, "the preamp " + quoted(params) + " is not a number"); continue; }
             if (channels != ChannelTarget::All) { keep(line, "a preamp for one channel is not supported"); continue; }
-            in.accept("dB");
+            in.accept_any_case("dB");
             if (!in.at_end()) warn(quoted(in.peek()) + " after the preamp was not understood and was ignored");
             // Equalizer APO adds up several preamps. The bound only keeps the sum finite.
-            clamp_to(prof.preamp_db += *v, -1e307, 1e307);
+            const double sum = prof.preamp_db + *v;
+            prof.preamp_db = sum;
+            if (clamp_to(prof.preamp_db, -1e307, 1e307)) warn(clamp_note("the sum of the preamps", sum, -1e307, 1e307, prof.preamp_db, " dB"));
             preamp_line = line_no;
             continue;
         }
@@ -519,7 +648,7 @@ ImportResult import_equalizer_apo(std::string_view text) {
             keep(line, "there are more than " + std::to_string(EqProfile::kMaxBands) + " filters");
             continue;
         }
-        if (f.thousands) thousands.add(line_no, short_number(f.band.freq_hz));
+        if (!f.thousands.empty()) thousands.add(line_no, std::move(f.thousands));
         for (const auto& note : f.notes) warn(note);
         f.band.channel = *channels;
         prof.bands.push_back(std::move(f.band));
@@ -531,8 +660,7 @@ ImportResult import_equalizer_apo(std::string_view text) {
     }
     if (thousands.count > 0) {
         line_no = thousands.first_line;
-        warn("the frequency was read as " + thousands.example +
-             " Hz: three digits after the point or comma are thousands, as in Equalizer APO" + thousands.more());
+        warn(thousands.example + thousands.more());
     }
     if (not_utf8.count > 0) {
         line_no = not_utf8.first_line;
@@ -588,14 +716,10 @@ std::string export_equalizer_apo(const EqProfile& prof) {
                 else if (b.width_kind != WidthKind::Default) token = low ? "LSC" : "HSC";
                 if (b.corner_freq && b.width_kind == WidthKind::Default) slope = kDefaultShelfSlopeDb;
             }
-            // Equalizer APO reads "100.125 Hz" as 100125 Hz (see Scanner::frequency); a
-            // fourth decimal avoids that.
-            std::string freq = number_text(b.freq_hz);
-            if (freq.size() >= 5 && freq[freq.size() - 4] == '.') freq += '0';
 
             out += start + (b.enabled ? "ON " : "OFF ") + token;
             if (slope > 0) out += " " + number_text(slope) + " dB";
-            out += " Fc " + freq + " Hz";
+            out += " Fc " + frequency_text(b.freq_hz) + " Hz";
             if (has_gain(b.type)) out += " Gain " + number_text(b.gain_db) + " dB";
             if (b.width_kind == WidthKind::Q) out += " Q " + number_text(b.width);
             if (b.width_kind == WidthKind::BandwidthOct) out += " BW Oct " + number_text(b.width);

@@ -13,8 +13,11 @@
 //  - GraphicEQ, Include, Delay, Copy, Convolution, Eval, IIR filters, formulas in `...`;
 //  - filters for channels other than left and right, and preamps for one channel;
 //  - everything between If and EndIf;
-//  - Device: the first device's lines are applied, lines for any other device are not;
-//  - Stage: lines for recording devices are not applied.
+//  - Device: the first device's lines are applied, lines for any other device are not, and
+//    none below a Device line without a name (it matches no device);
+//  - Stage: lines for recording devices are not applied;
+//  - commands, filter names and words like "Fc" with other capital or small letters than here:
+//    Equalizer APO ignores them, so applying them would change the sound.
 //
 // Files come from the internet, so any bytes are safe to import. Value ranges and size
 // limits are in limits.hpp. A line that can't be used never falls back to a default: it is

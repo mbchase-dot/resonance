@@ -3,31 +3,18 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <exception>
 #include <initializer_list>
 #include <optional>
 #include <sstream>
-#include <stdexcept>
 #include <utility>
 
 #include "detail.hpp"
 #include "res/config/limits.hpp"
+#include "toml_reader.hpp"
 
-// toml++ settings for files we don't trust. It is only used in this file.
-//  - Profiles nest 3 deep. The parser and its tree are recursive, so a low limit protects
-//    the stack.
-//  - toml++ 3.4 states some things about its input as assertions that a broken file can
-//    violate ("[[[" does). Its release build turns them into promises to the compiler, which
-//    is undefined behaviour. Here a failed assertion is an exception, and the file is refused.
-namespace {
-[[noreturn]] void toml_assertion_failed() { throw std::runtime_error("the file is not valid TOML"); }
-} // namespace
-#define TOML_MAX_NESTED_VALUES 16
-#include <toml++/impl/preprocessor.hpp>
-#undef TOML_ASSERT
-#undef TOML_ASSERT_ASSUME
-#define TOML_ASSERT(expr) ((expr) ? static_cast<void>(0) : toml_assertion_failed())
-#define TOML_ASSERT_ASSUME(expr) TOML_ASSERT(expr)
+// Only for writing. Files are read by toml_reader.hpp, which says why; without its parser, no
+// text from a file can get into toml++ by accident.
+#define TOML_ENABLE_PARSER 0
 #include <toml++/toml.hpp>
 
 namespace res::config {
@@ -56,73 +43,30 @@ const char* channel_text(ChannelTarget c) {
     return "all";
 }
 
-// The line of the first key with more than kMaxDots dots ("a.b.c..."), or 0. toml++ builds
-// one table per dot and frees them recursively, so a long enough key overflows the stack.
-// Follows just enough TOML to tell keys from strings and comments.
-std::size_t deep_key_line(std::string_view text) {
-    constexpr int kMaxDots = 8;
-    std::size_t line = 1;
-    int dots = 0;
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        const char c = text[i];
-        if (c == '#') { // comment: up to the end of the line
-            while (i + 1 < text.size() && text[i + 1] != '\n') ++i;
-        } else if (c == '"' || c == '\'') {
-            const std::string_view rest = text.substr(i);
-            const bool multi = rest.size() >= 3 && rest[1] == c && rest[2] == c;
-            i += multi ? 3 : 1;
-            for (; i < text.size(); ++i) {
-                if (text[i] == '\n') {
-                    ++line;
-                    if (!multi) break; // not allowed in TOML; the parser will say so
-                } else if (text[i] == '\\' && c == '"') {
-                    if (i + 1 < text.size() && text[i + 1] == '\n') ++line;
-                    ++i;
-                } else if (text[i] == c) {
-                    if (!multi) break;
-                    if (i + 2 < text.size() && text[i + 1] == c && text[i + 2] == c) {
-                        i += 2;
-                        while (i + 1 < text.size() && text[i + 1] == c) ++i; // quotes just before the end
-                        break;
-                    }
-                }
-            }
-        } else if (c == '\n') {
-            ++line;
-            dots = 0;
-        } else if (c == '=' || c == ',' || c == '[' || c == ']' || c == '{' || c == '}') {
-            dots = 0;
-        } else if (c == '.' && ++dots > kMaxDots) {
-            return line;
-        }
-    }
-    return 0;
-}
-
 // Reads the fields of one table. A field that is missing keeps its default; one with the
 // wrong type, or not a finite number, is reported and keeps its default too.
 class Fields {
 public:
-    Fields(const toml::table& t, std::string where, Warnings& warnings)
+    Fields(const TomlTable& t, std::string where, Warnings& warnings)
         : t_(t), where_(std::move(where)), warnings_(warnings) {}
 
     void warn(const std::string& text) const { warnings_.add(where_ + ": " + text); }
 
     // Reports fields we don't know: most likely a typing mistake.
     void check_names(std::initializer_list<std::string_view> known) const {
-        for (const auto& field : t_) {
-            const std::string_view key = field.first.str();
+        for (const auto& field : t_.fields) {
+            const std::string& key = field.first;
             if (std::find(known.begin(), known.end(), key) == known.end()) warn("unknown field " + quoted(key) + " ignored");
         }
     }
 
-    bool has(std::string_view key) const { return t_.contains(key); }
+    bool has(std::string_view key) const { return t_.get(key) != nullptr; }
 
     std::optional<double> number(std::string_view key) const {
         const auto* n = t_.get(key);
         if (!n) return std::nullopt;
-        if (const auto* i = n->as_integer()) return static_cast<double>(i->get());
-        if (const auto* f = n->as_floating_point(); f && std::isfinite(f->get())) return f->get();
+        if (n->kind == Kind::Integer) return static_cast<double>(n->integer);
+        if (n->kind == Kind::Float && std::isfinite(n->number)) return n->number;
         warn(std::string(key) + " is not a number");
         return std::nullopt;
     }
@@ -140,48 +84,51 @@ public:
     bool boolean(std::string_view key, bool fallback) const {
         const auto* n = t_.get(key);
         if (!n) return fallback;
-        if (const auto* b = n->as_boolean()) return b->get();
+        if (n->kind == Kind::Boolean) return n->boolean;
         warn(std::string(key) + " is not true or false, using " + (fallback ? "true" : "false"));
         return fallback;
     }
     std::string text(std::string_view key, std::string fallback) const {
         const auto* n = t_.get(key);
         if (!n) return fallback;
-        const auto* s = n->as_string();
-        if (!s) {
+        if (n->kind != Kind::String) {
             warn(std::string(key) + " is not text");
             return fallback;
         }
-        std::string clean = name_text(s->get());
-        if (clean != s->get()) warn(std::string(key) + ": line breaks, control characters or extra length removed");
+        std::string clean = name_text(n->text);
+        if (clean != n->text) warn(std::string(key) + ": line breaks, control characters or extra length removed");
         return clean;
     }
     void lines(std::string_view key, std::vector<std::string>& out) const {
         const auto* n = t_.get(key);
         if (!n) return;
-        const auto* a = n->as_array();
-        if (!a) { warn(std::string(key) + " is not a list of texts"); return; }
+        if (n->kind != Kind::Array) { warn(std::string(key) + " is not a list of texts"); return; }
         LineKeeper keeper(out);
-        for (const auto& item : *a) {
-            if (const auto* s = item.as_string()) keeper.add(s->get());
+        for (const auto& item : n->items) {
+            if (item.kind == Kind::String) keeper.add(item.text);
             else warn(std::string(key) + ": an entry is not text, ignored");
         }
         if (keeper.dropped() > 0) warn(std::string(key) + ": " + std::to_string(keeper.dropped()) + " lines too many, left out");
     }
     // A sub-table, or nullptr.
-    const toml::table* table(std::string_view key) const {
+    const TomlTable* table(std::string_view key) const {
         const auto* n = t_.get(key);
-        if (n && !n->is_table()) warn(std::string(key) + " is not a table, ignored");
-        return n ? n->as_table() : nullptr;
+        if (!n) return nullptr;
+        if (n->kind == Kind::Table) return n->table.get();
+        warn(std::string(key) + " is not a table, ignored");
+        return nullptr;
     }
-    const toml::array* tables(std::string_view key) const {
+    const std::vector<TomlValue>* tables(std::string_view key) const {
         const auto* n = t_.get(key);
-        if (n && !n->is_array()) warn(std::string(key) + " is not a list, ignored (write [[" + where_ + "." + std::string(key) + "]])");
-        return n ? n->as_array() : nullptr;
+        if (!n) return nullptr;
+        if (n->kind == Kind::Array) return &n->items;
+        warn(std::string(key) + " is not a list, ignored (write [[" + where_ + "." + std::string(key) + "]])");
+        return nullptr;
     }
 
 private:
-    const toml::table& t_;
+    using Kind = TomlValue::Kind;
+    const TomlTable& t_;
     std::string where_;
     Warnings& warnings_;
 };
@@ -290,29 +237,20 @@ ProfileParse profile_from_toml(std::string_view text) {
     };
     if (text.size() > limits::kMaxFileBytes)
         return refuse("the file is larger than " + std::to_string(limits::kMaxFileBytes / (1024 * 1024)) + " MB");
-    if (const auto line = deep_key_line(text); line > 0)
-        return refuse("line " + std::to_string(line) + ": a name has too many parts");
 
-    toml::table root;
-    try {
-        root = toml::parse(text);
-    } catch (const toml::parse_error& e) {
-        std::ostringstream os;
-        os << "line " << e.source().begin.line << ": " << clean_line(e.description(), 300);
-        return refuse(os.str());
-    } catch (const std::exception& e) {
-        return refuse(e.what());
-    }
+    std::string error;
+    const auto root = read_toml(text, error);
+    if (!root) return refuse(std::move(error));
 
-    const auto* schema = root.get_as<std::int64_t>("schema");
-    if (!schema) return refuse("missing 'schema' (it must be a whole number)");
-    if (schema->get() > Profile::kSchema)
-        return refuse("profile was written by a newer Resonance (schema " + std::to_string(schema->get()) + ")");
-    if (schema->get() < 1) return refuse("'schema' must be 1");
+    const auto* schema = root->get("schema");
+    if (!schema || schema->kind != TomlValue::Kind::Integer) return refuse("missing 'schema' (it must be a whole number)");
+    if (schema->integer > Profile::kSchema)
+        return refuse("profile was written by a newer Resonance (schema " + std::to_string(schema->integer) + ")");
+    if (schema->integer < 1) return refuse("'schema' must be 1");
 
     auto& p = r.profile;
     Warnings warnings(r.warnings);
-    const Fields top(root, "profile", warnings);
+    const Fields top(*root, "profile", warnings);
     top.check_names({"schema", "name", "device", "eq", "limiter"});
     p.name = top.text("name", "Unnamed");
 
@@ -334,9 +272,8 @@ ProfileParse profile_from_toml(std::string_view text) {
             std::size_t idx = 0;
             for (const auto& node : *bands) {
                 const std::string where = "eq.band " + std::to_string(++idx);
-                const auto* bt = node.as_table();
-                if (!bt) { warnings.add(where + ": not a table, ignored"); continue; }
-                auto band = read_band(Fields(*bt, where, warnings));
+                if (node.kind != TomlValue::Kind::Table) { warnings.add(where + ": not a table, ignored"); continue; }
+                auto band = read_band(Fields(*node.table, where, warnings));
                 if (!band) continue;
                 if (p.eq.bands.size() >= EqProfile::kMaxBands) {
                     warnings.add(where + ": more than " + std::to_string(EqProfile::kMaxBands) + " bands, ignored");

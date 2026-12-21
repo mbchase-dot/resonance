@@ -20,15 +20,23 @@ bool is_control(char32_t cp) noexcept {
 }
 
 // A corner-frequency shelf is centred away from its stated frequency, further with more
-// gain and less slope. The centre can end up too high to be used. (Too low is harmless: the
-// engine holds it at kFreqMinHz, far below anything audible.)
-bool check_centre(const EqBand& b, std::string& problem) {
+// gain and less slope. The centre follows the same rule as any other frequency: too high and
+// the shelf can't be used, too low and it moves up to kFreqMinHz. The shelf is then given by
+// its centre, because the corner that belongs to this centre can be too high.
+bool check_centre(EqBand& b, std::string& problem, std::vector<std::string>& notes) {
     if (!b.corner_freq) return true;
     const double centre = to_filter_spec(b, 192000.0).freq_hz;
-    if (centre <= limits::kFreqMaxHz) return true;
-    problem = "with this gain and slope the shelf's centre is at " + short_number(centre) + " Hz, above " +
-              short_number(limits::kFreqMaxHz) + " Hz";
-    return false;
+    const std::string where = "with this gain and slope the shelf's centre is at " + short_number(centre) + " Hz, ";
+    if (centre > limits::kFreqMaxHz) {
+        problem = where + "above " + short_number(limits::kFreqMaxHz) + " Hz";
+        return false;
+    }
+    if (centre < limits::kFreqMinHz) {
+        notes.push_back(where + "below " + short_number(limits::kFreqMinHz) + " Hz; it was moved there");
+        b.freq_hz = limits::kFreqMinHz;
+        b.corner_freq = false;
+    }
+    return true;
 }
 
 } // namespace
@@ -92,14 +100,11 @@ void append_utf8(std::string& out, char32_t cp) {
     }
 }
 
-bool is_valid_utf8(std::string_view s) noexcept {
+std::size_t valid_utf8_length(std::string_view s) noexcept {
     char32_t cp = 0;
-    while (!s.empty()) {
-        const auto n = decode_utf8(s, cp);
-        if (n == 0) return false;
-        s.remove_prefix(n);
-    }
-    return true;
+    std::size_t at = 0;
+    while (const auto n = decode_utf8(s.substr(at), cp)) at += n;
+    return at;
 }
 
 std::string clean_line(std::string_view s, std::size_t max_bytes) {
@@ -209,7 +214,7 @@ bool check_band(EqBand& b, std::string& problem, std::vector<std::string>& notes
             return false;
         }
         b.width = 0.0;
-        return check_centre(b, problem);
+        return check_centre(b, problem, notes);
     }
     const char* what = "Q";
     const char* unit = "";
@@ -234,7 +239,7 @@ bool check_band(EqBand& b, std::string& problem, std::vector<std::string>& notes
     }
     const double w = b.width;
     if (clamp_to(b.width, lo, hi)) notes.push_back(clamp_note(what, w, lo, hi, b.width, unit));
-    return check_centre(b, problem);
+    return check_centre(b, problem, notes);
 }
 
 std::string canonical_token(const EqBand& b) {

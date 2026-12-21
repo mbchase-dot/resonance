@@ -522,7 +522,7 @@ TEST_CASE("odd but usable filter lines: used like Equalizer APO does, and mentio
         {"Filter: ON LSC Fc 100 Hz Gain 3 dB BW Oct 2", WidthKind::Default, 0, "bandwidth was ignored"},
         {"Filter: ON PK 6 dB Fc 100 Hz Gain 3 dB Q 1", WidthKind::Q, 1, "slope was ignored"},
         {"Filter: ON PK Fc 100 Hz Gain 3 dB Q 1 please", WidthKind::Q, 1, "'please'"},
-        {"filter:on pk fc100hz gain3db q1", WidthKind::Q, 1, ""},
+        {"Filter:ON PK Fc100Hz Gain3dB Q1", WidthKind::Q, 1, ""},
         {"Filter: ON PK Q 1 Gain +3 dB Fc 1e2 Hz", WidthKind::Q, 1, ""},
     };
     for (const auto& c : cases) {
@@ -536,6 +536,159 @@ TEST_CASE("odd but usable filter lines: used like Equalizer APO does, and mentio
         CHECK(r.warnings.size() == (*c.word ? 1 : 0));
         CHECK((!*c.word || mentions(r.warnings, c.word)));
     }
+}
+
+// U5. Equalizer APO compares commands with == ("Filter" with the start of the name) and reads
+// filter lines with case-sensitive regular expressions: FilterEngine.cpp, *FilterFactory.cpp in
+// https://sourceforge.net/p/equalizerapo/code/HEAD/tree/trunk/
+TEST_CASE("lines that Equalizer APO ignores because of capital and small letters are not applied, and named") {
+    struct Case { const char *line, *right, *written; };
+    const Case ignored[] = {
+        {"filter 1: ON PK Fc 100 Hz Gain 3 dB Q 1", "Filter", "filter"},
+        {"FILTER: ON PK Fc 100 Hz Gain 3 dB Q 1", "Filter", "FILTER"},
+        {"Filter: on PK Fc 100 Hz Gain 3 dB Q 1", "ON", "on"},
+        {"Filter: Off PK Fc 100 Hz Gain 3 dB Q 1", "OFF", "Off"},
+        {"Filter: ON pk Fc 100 Hz Gain 3 dB Q 1", "PK", "pk"},
+        {"Filter: ON modal Fc 100 Hz Gain 3 dB Q 1", "Modal", "modal"},
+        {"Filter: ON PK fc 100 Hz Gain 3 dB Q 1", "Fc", "fc"},
+        {"Filter: ON PK FC 100 Hz Gain 3 dB Q 1", "Fc", "FC"},
+        {"Filter: ON PK Fc 100 hz Gain 3 dB Q 1", "Hz", "hz"},
+        {"Filter: ON LSC Fc 100HZ Gain 3 dB Q 1", "Hz", "HZ"},
+        {"Filter: ON PK Fc 100 Hz gain 3 dB Q 1", "Gain", "gain"},
+        {"Filter: ON HSC Fc 100 Hz Gain 3 db Q 1", "dB", "db"},
+        {"Filter: ON PK Fc 100 Hz Gain 3 dB q 1", "Q", "q"},
+        {"Filter: ON AP Fc 100 Hz bw Oct 1", "BW", "bw"},
+        {"Filter: ON PEQ Fc 100 Hz Gain 3 dB BW oct 1", "Oct", "oct"},
+        {"filter:on pk fc100hz gain3db q1", "Filter", "filter"},
+        {"preamp: -3 dB", "Preamp", "preamp"},
+        {"PREAMP: -3 dB", "Preamp", "PREAMP"},
+        {"include: more.txt", "Include", "include"},
+        {"graphicEQ: 20 0; 40 1", "GraphicEQ", "graphicEQ"},
+    };
+    for (const auto& c : ignored) {
+        const auto r = import_equalizer_apo(c.line);
+        CAPTURE(c.line);
+        CHECK(r.profile.bands.empty());
+        CHECK(r.profile.preamp_db == 0.0);
+        REQUIRE(r.warnings.size() == 1);
+        CHECK(r.warnings[0].rfind("line 1: not applied, Equalizer APO ignores it because of capital and small letters: write '" + std::string(c.right) +
+                                      "', not '" + c.written + "'", 0) == 0);
+        CHECK(r.profile.unsupported == std::vector<std::string>{c.line});
+    }
+    // A width that Equalizer APO doesn't see leaves the filter with its default one.
+    struct Default { const char *line, *right; FilterType type; };
+    const Default defaults[] = {
+        {"Filter: ON LSC Fc 100 Hz Gain 3 dB q 1", "'Q', not 'q'", FilterType::LowShelf},
+        {"Filter: ON LS 6 db Fc 100 Hz Gain 3 dB", "'dB', not 'db'", FilterType::LowShelf},
+        {"Filter: ON LPQ Fc 100 Hz q 2", "'Q', not 'q'", FilterType::LowPass},
+        {"Filter: ON NO Fc 100 Hz BW OCT 2", "'Oct', not 'OCT'", FilterType::Notch},
+    };
+    for (const auto& c : defaults) {
+        const auto r = import_equalizer_apo(c.line);
+        CAPTURE(c.line);
+        REQUIRE(r.profile.bands.size() == 1);
+        CHECK(r.profile.bands[0].type == c.type);
+        CHECK(r.profile.bands[0].width_kind == WidthKind::Default);
+        CHECK_FALSE(r.profile.bands[0].corner_freq);
+        REQUIRE(r.warnings.size() == 1);
+        CHECK(mentions(r.warnings, c.right));
+    }
+    // The command that isn't one changes nothing for the lines below it.
+    const std::string f = "Filter: ON PK Fc 100 Hz Gain 3 dB Q 1\n";
+    for (const char* line : {"device: B", "DEVICE:", "if: a", "else:", "channel: C", "Stages: capture", "stage: capture"}) {
+        const auto r = import_equalizer_apo(std::string("Channel: L\n") + line + "\n" + f);
+        CAPTURE(line);
+        REQUIRE(r.profile.bands.size() == 1);
+        CHECK(r.profile.bands[0].channel == ChannelTarget::Left);
+        CHECK(r.warnings.size() == 1);
+    }
+    CHECK(import_equalizer_apo("If: a\nendif:\n" + f).profile.bands.empty());
+    CHECK(import_equalizer_apo("Device: A\nDevice: B\ndevice: A\n" + f).profile.bands.empty());
+    // These it reads in any case.
+    const auto any = import_equalizer_apo("Device: ALL\nChannel: l\nPreamp: 0 DB\nChannel: All\nPreamp: -2 db\n" + f);
+    CHECK(any.profile.preamp_db == -2);
+    CHECK(any.profile.bands.size() == 1);
+    CHECK(any.warnings.size() == 1); // the preamp for one channel
+}
+
+TEST_CASE("a Device line without a name matches no device, as in Equalizer APO") {
+    const std::string f = "Filter: ON PK Fc 100 Hz Gain 3 dB Q 1\n";
+    for (const char* device : {"Device:", "Device: ", "Device: ;", "Device: ; ;\t"}) {
+        CAPTURE(device);
+        const auto r = import_equalizer_apo(std::string(device) + "\nPreamp: -3 dB\n" + f);
+        CHECK(r.profile.bands.empty());
+        CHECK(r.profile.preamp_db == 0.0);
+        REQUIRE(r.warnings.size() == 3);
+        CHECK(r.warnings[0].rfind("line 1: without a name this matches no device in Equalizer APO", 0) == 0);
+        CHECK(r.warnings[1].rfind("line 2: not applied, the Device line above it names no device", 0) == 0);
+        CHECK(r.warnings[2].rfind("line 3: not applied, the Device line above it names no device", 0) == 0);
+        // It isn't "the first device", and the next Device line ends it.
+        CHECK(import_equalizer_apo(std::string(device) + "\n" + f + "Device: A\n" + f).profile.bands.size() == 1);
+        CHECK(import_equalizer_apo("Device: A\n" + f + device + "\n" + f + "Device: A\n" + f).profile.bands.size() == 2);
+        CHECK(import_equalizer_apo(std::string(device) + "\n" + f + "Device: all\n" + f).profile.bands.size() == 1);
+    }
+    CHECK(import_equalizer_apo("Device: ; all\n" + f).profile.bands.size() == 1);
+}
+
+TEST_CASE("three digits after the point: the warning says how it is read and how to write the other") {
+    // U4. Equalizer APO: BiQuadFilterFactory::getFreq.
+    struct Case { const char *fc, *read, *other, *write; bool usable; };
+    const Case cases[] = {
+        {"105.000", "105000 Hz", "for 105 Hz", "'Fc 105 Hz'", false},
+        {"105,000", "105000 Hz", "for 105 Hz", "'Fc 105 Hz'", false},
+        {"120.125", "120125 Hz", "for 120.125 Hz", "'Fc 120.1250 Hz'", false},
+        {"8.000", "8000 Hz", "for 8 Hz", "'Fc 8 Hz'", true},
+        {"62.500", "62500 Hz", "for 62.5 Hz", "'Fc 62.5 Hz'", true},
+    };
+    for (const auto& c : cases) {
+        const auto r = import_equalizer_apo(std::string("Filter: ON PK Fc ") + c.fc + " Hz Gain 3 dB Q 1");
+        CAPTURE(c.fc);
+        CHECK(r.profile.bands.size() == (c.usable ? 1u : 0u));
+        CHECK(mentions(r.warnings, std::string("line 1: ") + (c.usable ? "Equalizer APO reads" : "frequency " + std::string(c.read) + " is outside 1 to 96000 Hz. Equalizer APO reads")));
+        CHECK(mentions(r.warnings, std::string("reads 'Fc ") + c.fc + " Hz' as " + c.read + ","));
+        CHECK(mentions(r.warnings, std::string(c.other) + " write " + c.write));
+        // The advice works.
+        const std::string advice = c.write;
+        const auto fixed = import_equalizer_apo("Filter: ON PK " + advice.substr(1, advice.size() - 2) + " Gain 3 dB Q 1");
+        REQUIRE(fixed.profile.bands.size() == 1);
+        CHECK(fixed.warnings.empty());
+        CHECK("for " + printed("%.6g", fixed.profile.bands[0].freq_hz) + " Hz" == std::string(c.other));
+    }
+    // A corner shelf can end up out of range at a lower frequency.
+    CHECK(mentions(import_equalizer_apo("Filter: ON LS 6dB Fc 60.000 Hz Gain 20 dB").warnings, "for 60 Hz write 'Fc 60 Hz'"));
+    // Only the frequency that counts is explained, and only if that is the problem.
+    CHECK_FALSE(mentions(import_equalizer_apo("Filter: ON PK Fc 100 Hz Gain 3 dB Q 1 Fc 8.000 Hz").warnings, "thousands"));
+    CHECK_FALSE(mentions(import_equalizer_apo("Filter: ON PK Fc 8.000 Hz Gain 3 dB").warnings, "thousands"));
+}
+
+TEST_CASE("a corner shelf centred below 1 Hz is moved there with a warning") {
+    // U6. The centre is |gain| / 80 / S decades below the corner of a high shelf, S being the
+    // slope / 12.
+    for (const double slope : {0.6, 1.0, 2.0, 6.0}) {
+        for (const double gain : {-30.0, -12.0, 3.0, 20.0, 30.0}) {
+            const double centre = 25.0 * std::pow(10.0, -std::abs(gain) / 80.0 * 12.0 / slope);
+            const std::string line = "Filter: ON HS " + printed("%.1f", slope) + " dB Fc 25 Hz Gain " + printed("%.0f", gain) + " dB";
+            CAPTURE(line);
+            const auto r = import_equalizer_apo(line);
+            REQUIRE(r.profile.bands.size() == 1);
+            const double played = to_filter_spec(r.profile.bands[0], 48000.0).freq_hz;
+            if (centre >= 1.0) {
+                CHECK(r.warnings.empty());
+                CHECK(played == doctest::Approx(centre).epsilon(1e-9));
+            } else {
+                REQUIRE(r.warnings.size() == 1);
+                CHECK(r.warnings[0].find("line 1: with this gain and slope the shelf's centre is at " + printed("%.4g", centre).substr(0, 4)) == 0);
+                CHECK(r.warnings[0].find("below 1 Hz; it was moved there") != std::string::npos);
+                CHECK(played == 1.0);
+                // What is stored is what is played: no second warning.
+                const auto again = import_equalizer_apo(export_equalizer_apo(r.profile));
+                CHECK(again.warnings.empty());
+                CHECK(to_filter_spec(again.profile.bands.at(0), 48000.0).freq_hz == 1.0);
+            }
+        }
+    }
+    const auto sum = import_equalizer_apo("Preamp: 1e308 dB\nPreamp: 1e307 dB\nPreamp: -1e307 dB\n");
+    CHECK(mentions(sum.warnings, "line 1: the sum of the preamps"));
 }
 
 TEST_CASE("hostile files: long lines, control characters, bad encodings") {

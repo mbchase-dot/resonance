@@ -13,7 +13,7 @@
 
 namespace res::config::limits {
 
-inline constexpr double kFreqMinHz = 1.0;
+inline constexpr double kFreqMinHz = 1.0;        // also for the centre of a corner shelf
 inline constexpr double kFreqMaxHz = 96000.0;    // half of 192 kHz, our highest sample rate
 inline constexpr double kGainMaxDb = 30.0;       // each band: -30 to +30 dB
 inline constexpr double kPreampMinDb = -120.0;   // -120 is used in the wild as "mute"

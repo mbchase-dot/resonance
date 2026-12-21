@@ -11,6 +11,7 @@ add_library(res_config STATIC
   src/detail.cpp
   src/eq_profile.cpp
   src/profile.cpp
+  src/toml_reader.cpp
 )
 target_include_directories(res_config PUBLIC include)
 target_link_libraries(res_config PUBLIC res_dsp PRIVATE tomlplusplus::tomlplusplus)
