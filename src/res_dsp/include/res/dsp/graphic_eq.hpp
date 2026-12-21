@@ -4,6 +4,7 @@
 
 #include <array>
 #include <span>
+#include <vector>
 
 #include "res/dsp/parametric_eq.hpp"
 
@@ -26,6 +27,7 @@ public:
     EffectInfo info() const override;
 
     double response_db(double freq_hz) const noexcept { return eq_.response_db(freq_hz); }
+    std::vector<FilterSpec> filters() const { return eq_.filters(); } // see ParametricEq::filters
 
 private:
     Layout layout_;

@@ -27,21 +27,27 @@ struct BiquadCoeffs {
     std::complex<double> response(double w) const noexcept;
 };
 
+// Filter memory on its own, so several channels can share one set of coefficients.
+struct BiquadState {
+    double z1 = 0.0, z2 = 0.0;
+
+    double process(double x, const BiquadCoeffs& c) noexcept {
+        const double y = c.b0 * x + z1;
+        z1 = (c.b1 * x + z2) - c.a1 * y; // this order keeps the feedback path one addition shorter
+        z2 = c.b2 * x - c.a2 * y;
+        return y;
+    }
+};
+
 class Biquad {
 public:
     void set(const BiquadCoeffs& c) noexcept { c_ = c; }
-    void reset() noexcept { z1_ = z2_ = 0.0; }
-
-    double process(double x) noexcept {
-        const double y = c_.b0 * x + z1_;
-        z1_ = c_.b1 * x - c_.a1 * y + z2_;
-        z2_ = c_.b2 * x - c_.a2 * y;
-        return y;
-    }
+    void reset() noexcept { state_ = {}; }
+    double process(double x) noexcept { return state_.process(x, c_); }
 
 private:
     BiquadCoeffs c_;
-    double z1_ = 0.0, z2_ = 0.0;
+    BiquadState state_;
 };
 
 struct FilterSpec {
@@ -63,8 +69,36 @@ struct SectionSet {
     std::complex<double> response(double w) const noexcept;
 };
 
-// Designs the sections for one EQ band. Frequency is clamped to (0, 0.49 * fs).
+// Highest frequency a filter is designed for, as a share of the sample rate.
+inline constexpr double kMaxDesignFreq = 0.49;
+
+// Designs the sections for one EQ band. Frequency is clamped to 1 Hz .. kMaxDesignFreq * fs.
 SectionSet design(const FilterSpec& spec, double sample_rate) noexcept;
+
+// Redesigns one band every sample while its frequency, gain and Q move in straight lines (a
+// parameter ramp). Gives the same filters as calling design() each time, but steps sin, cos and
+// 10^x with one multiplication instead of evaluating them, so it is cheap enough to run per
+// sample. Rounding grows with the number of steps: start a new ramp every hundred or so.
+class DesignRamp {
+public:
+    // `start` holds the values before the first sample; next() moves by the steps, then designs.
+    // The frequency must stay between 1 Hz and kMaxDesignFreq * fs over the whole ramp.
+    DesignRamp(const FilterSpec& start, double freq_step_hz, double gain_step_db, double q_step,
+               double sample_rate) noexcept;
+
+    int section_count() const noexcept { return count_; }
+    // Writes section_count() sections.
+    void next(BiquadCoeffs* sections) noexcept;
+
+private:
+    FilterType type_;
+    int count_;
+    double sin_half_, cos_half_;      // of w0 / 2
+    double sin_step_, cos_step_;      // rotation of w0 / 2 per sample
+    double amp_, amp_step_;           // RBJ's A = 10^(gain / 40), and its ratio per sample
+    double q_, q_step_;
+    std::array<double, kMaxSections> two_q_; // pass filters: 2Q per section, 0 = first order
+};
 
 // Magnitude in dB of a band at frequency f (for the UI graph and tests).
 double magnitude_db(const SectionSet& s, double freq_hz, double sample_rate) noexcept;
