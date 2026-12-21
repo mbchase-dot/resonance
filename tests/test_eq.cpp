@@ -525,25 +525,27 @@ TEST_CASE("Huge finite parameters are clamped to the nearest valid value") {
     CHECK(eq.response_db(1000) == doctest::Approx(30.0).epsilon(1e-9));
 }
 
-TEST_CASE("NaN, infinite and absurd input samples count as silence and leave no trace") {
+TEST_CASE("NaN and infinite input samples count as silence, huge finite ones as +120 dBFS") {
     const auto clean = tone(0.2, 440, 48000);
     const auto is_bad = [](std::size_t i) { return i >= 1000 && i < 1300 && i % 7 == 0; };
-    const auto silenced = [&](std::size_t i) { return is_bad(i) ? 0.0 : clean(i); };
-    const auto broken = [&](std::size_t i) {
-        const double bad[] = {kNan, kInf, -kInf, 1e300, -3.4e38};
-        return is_bad(i) ? bad[i % 5] : clean(i);
-    };
-    Stereo out[2] = {Stereo(0), Stereo(0)};
-    for (int k = 0; k < 2; ++k) {
-        ParametricEq eq;
-        Arena a(64);
-        REQUIRE(eq.prepare({48000, 2, 64}, a));
-        set_band(eq, 0, {FilterType::Peak, 100, 12, 10, 12});
-        set_band(eq, 1, {FilterType::LowPass, 8000, 0, 0.7, 48});
-        out[k] = k == 0 ? run(eq, 4800, 64, silenced, silenced) : run(eq, 4800, 64, broken, broken);
+    const double bad[2][3] = {{kNan, kInf, -kInf}, {1e300, -3.4e38, 1.0001e6}};
+    const double same_as[2][3] = {{0, 0, 0}, {1e6, -1e6, 1e6}};
+    for (int kind = 0; kind < 2; ++kind) {
+        Stereo out[2] = {Stereo(0), Stereo(0)};
+        for (int k = 0; k < 2; ++k) {
+            const auto x = [&](std::size_t i) { return is_bad(i) ? (k == 0 ? same_as : bad)[kind][i % 3] : clean(i); };
+            ParametricEq eq;
+            Arena a(64);
+            REQUIRE(eq.prepare({48000, 2, 64}, a));
+            set_band(eq, 0, {FilterType::Peak, 100, 12, 10, 12});
+            set_band(eq, 1, {FilterType::LowPass, 8000, 0, 0.7, 48});
+            out[k] = run(eq, 4800, 64, x, x);
+        }
+        CAPTURE(kind);
+        CHECK(same_bits(out[0].l, out[1].l));
+        CHECK(same_bits(out[0].r, out[1].r));
+        CHECK(std::isfinite(out[1].l.back()));
     }
-    CHECK(same_bits(out[0].l, out[1].l));
-    CHECK(same_bits(out[0].r, out[1].r));
 }
 
 TEST_CASE("Long silence decays to exact zero without denormals, and the next sound is unaffected") {

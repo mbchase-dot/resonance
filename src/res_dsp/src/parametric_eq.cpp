@@ -255,7 +255,7 @@ void ParametricEq::process(Block& block) noexcept {
         return; // bit-identical when the EQ has nothing to do
 
     for (std::uint32_t c = 0; c < chans; ++c)
-        for (double& x : block.channel(c)) x = audio_or_zero(x);
+        for (double& x : block.channel(c)) x = clean_sample(x);
 
     for (auto& b : bands_) {
         for (std::uint32_t start = 0; start < frames && b.running;) {
