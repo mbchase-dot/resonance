@@ -58,6 +58,12 @@ int cmd_list(IDeviceBackend& b) {
 }
 
 const DeviceInfo* find_device(const std::vector<DeviceInfo>& devices, const char* which) {
+    if (!std::strcmp(which, "default")) { // default output device
+        for (const auto& d : devices)
+            if (d.flow == Flow::Render && d.is_default) return &d;
+        std::fprintf(stderr, "No default output device.\n");
+        return nullptr;
+    }
     char* end = nullptr;
     const unsigned long idx = std::strtoul(which, &end, 10);
     if (end && *end == '\0' && idx < devices.size()) return &devices[idx];
@@ -217,7 +223,7 @@ int cmd_restore(IDeviceBackend& b, int argc, char** argv) {
 }
 
 int usage() {
-    std::printf("usage: resdev list | formats <n|id> | watch\n"
+    std::printf("usage: resdev list | formats <n|id|default> | watch\n"
                 "       resdev setformat <n|id> <rate> <16|24|24in32|32|f32> --method policy|property --yes\n"
                 "       resdev restore <n|id> --method policy|property --yes\n");
     return 1;
