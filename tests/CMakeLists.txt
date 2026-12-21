@@ -26,6 +26,7 @@ add_executable(res_tests
   test_rack.cpp
   test_harness.cpp
   test_profile.cpp
+  test_config_fuzz.cpp
   harness.cpp
   rt_guard.cpp
 )
