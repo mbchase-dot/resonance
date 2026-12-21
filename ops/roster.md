@@ -1,8 +1,14 @@
 # Resonance: Roster
 
-Kept by: Head of People. Last updated: 2026-12-21 (M0).
+Kept by: Head of People. Last updated: 2026-12-21 (after M1 sign-off).
 
-Nobody has been spun up yet. Every role below is **briefed (task cards written) and waiting for Mason's M0 approval**. On approval, each role is started as its own agent with its task cards and `docs/architecture.md` as its brief.
+**Correction (2026-12-21):** through M1 and early M2, no separate agents were hired. The CEO did every role's cards itself and graded its own work (see ops/performance-log.md). On 2026-12-21 Mason approved switching to real, separate agents where that is more efficient and precise:
+- independent parts of a milestone go to separate worker agents (2-5 at a time);
+- a separate QA agent checks every result, so nobody grades their own work;
+- small or strictly sequential steps (for example a VM test run) stay with one agent;
+- strike rules unchanged: one written warning, then fire and replace with a handoff note.
+
+Each hire below is a separate Claude agent started with its task cards and `docs/architecture.md` as its brief. "Acting" means the CEO did the work without a hire.
 
 | Role | Reports to | Agent | Status | Strikes | First cards |
 |---|---|---|---|---|---|
@@ -13,7 +19,7 @@ Nobody has been spun up yet. Every role below is **briefed (task cards written) 
 | Effects Engineer | Architect | — | Briefed, starts M2 | 0 | FX-1 |
 | Platform Audio Engineer | Architect | — | Briefed | 0 | PLT-1…3, S1–S3 |
 | UI Engineer | Architect | — | Briefed | 0 | UI-S5, UI-1 |
-| QA & Performance Engineer | CEO (independent) | — | Briefed | 0 | QA-S6, QA-1, QA-2 |
+| QA & Performance Engineer | CEO (independent) | QA agent #1 (hired 2026-12-21) | Active: re-checking the self-graded M1/M2 cards | 0 | QA-RECHECK-1, then reviews every new card |
 | Tech Writer | CEO | — | Briefed | 0 | TW-1, TW-2 |
 
 ## Proposed future hires (not hired)
@@ -29,3 +35,4 @@ Nobody has been spun up yet. Every role below is **briefed (task cards written) 
 | Date | Change | Reason |
 |---|---|---|
 | 2026-12-21 | Roster created, all roles briefed | M0 |
+| 2026-12-21 | Corrected: M1/early M2 done by the CEO acting in every role. Hired QA agent #1 for an independent recheck. Other roles are hired as their next cards start. | Mason approved real separate agents |
