@@ -22,6 +22,7 @@ constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_DEVICE_EVENT = WM_APP + 2;
 constexpr UINT ID_OPEN = 1001;
 constexpr UINT ID_EXIT = 1002;
+UINT g_taskbar_created = 0; // Explorer restarted: re-add the tray icon
 
 HWND g_msg_hwnd = nullptr;
 res::tray::SharedState g_state;
@@ -65,7 +66,15 @@ void show_menu(HWND hwnd) {
 }
 
 LRESULT CALLBACK msg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_taskbar_created && msg == g_taskbar_created) {
+        Shell_NotifyIconW(NIM_ADD, &g_nid);
+        return 0;
+    }
     switch (msg) {
+    case WM_CLOSE:       // taskkill (without /F), installers and updaters ask us to quit this way
+    case WM_ENDSESSION:  // sign-out / shutdown
+        PostQuitMessage(0);
+        return 0;
     case WM_TRAY:
         if (LOWORD(lp) == WM_LBUTTONDBLCLK || LOWORD(lp) == WM_LBUTTONUP) g_window->open(g_inst);
         if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) show_menu(hwnd);
@@ -138,7 +147,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     wc.hInstance = inst;
     wc.lpszClassName = L"ResonanceTrayMsg";
     RegisterClassExW(&wc);
-    g_msg_hwnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
+    // A hidden top-level window (not HWND_MESSAGE) so it receives the WM_CLOSE that a plain
+    // `taskkill` or an installer sends, and shutdown messages. WS_EX_TOOLWINDOW keeps it off Alt+Tab.
+    g_msg_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"Resonance", WS_POPUP, 0, 0, 0, 0, nullptr,
+                                 nullptr, inst, nullptr);
+    g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
 
     g_nid.cbSize = sizeof g_nid;
     g_nid.hWnd = g_msg_hwnd;

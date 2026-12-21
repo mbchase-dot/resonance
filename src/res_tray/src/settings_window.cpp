@@ -159,15 +159,15 @@ void SettingsWindow::draw_ui() {
     ImGui::Separator();
 
     if (ImGui::BeginTable("devices", 5,
-                          ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable |
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp |
                               ImGuiTableFlags_ScrollY,
                           {0, ImGui::GetContentRegionAvail().y * 0.55f})) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Device");
-        ImGui::TableSetupColumn("Type");
-        ImGui::TableSetupColumn("State");
-        ImGui::TableSetupColumn("Windows format (bitrate)");
-        ImGui::TableSetupColumn("");
+        ImGui::TableSetupColumn("Device", ImGuiTableColumnFlags_WidthStretch, 3.0f);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+        ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Windows format (bitrate)", ImGuiTableColumnFlags_WidthStretch, 3.0f);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableHeadersRow();
         for (int i = 0; i < static_cast<int>(state_.devices.size()); ++i) {
             const auto& d = state_.devices[i];

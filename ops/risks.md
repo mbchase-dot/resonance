@@ -16,6 +16,7 @@ Owner: CEO, with the Chief Architect. Rated Likelihood / Impact as High, Medium,
 | **R10** | **No Windows spatial sound registration for third parties.** Microsoft's spatial sound docs list only Dolby Atmos, DTS:X, DTS Headphone:X and Windows Sonic. | H / L | Virtualize 5.1/7.1 content ourselves; virtual 7.1 device in phase 2. | Architect | — |
 | **R11** | **Bluetooth codec info** probably isn't exposed by Windows. | H / L | Spike S3; UI says "not reported by Windows" instead of guessing. | Platform Audio | — |
 | **R12** | **Hearing test misread as medical.** | L / M | Clear "not a medical test" label; gentle capped curve. | Tech Writer | — |
+| **R14** | **Unsigned exes are slowed or blocked.** The first launch of the unsigned tray app on Mason's PC took 27 s (warm launches 34 ms), probably a reputation scan; App Control is enforced on his PC. | M / M | Authenticode-sign every exe and DLL from M3 (cloud signing, e.g. Azure Trusted Signing, or an OV cert); measure first-launch time in QA. | Platform + QA | Before any build is shared beyond Mason. |
 | **R13** | **Agent quality.** Agents inventing Windows APIs or looping. | M / M | "No undocumented guesses" rule; spikes before builds; HR strike process; QA gate. | HR | Any firing. |
 
 ## Things that need Mason's OK before they happen
