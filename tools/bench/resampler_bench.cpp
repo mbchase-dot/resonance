@@ -5,7 +5,8 @@
 // Metrics (44.1 -> 48 kHz unless noted):
 //   THD+N   1 kHz at -1 dBFS: residual after removing the fitted sine, dB relative to the sine
 //   ripple  max deviation of 20 Hz..19 kHz tones from 0 dB, dB
-//   alias   48 -> 44.1 kHz, 23 kHz tone at -1 dBFS: worst output component in 0..20 kHz, dB
+//   alias   48 -> 44.1 kHz, 23 kHz tone at -1 dBFS: level of its alias at 21.1 kHz, dB
+//           (this used to look for it below 20 kHz, where it can't be)
 //   CPU     ns per output sample per channel (single thread)
 
 #include <samplerate.h>
@@ -50,22 +51,19 @@ void fit(const std::vector<double>& y, double f, int fs, std::size_t a, std::siz
     resid_db = 10 * std::log10(std::max(r, 1e-300) / p);
 }
 
-// Worst component below 20 kHz via a Hann-windowed DFT on a 1 Hz-ish grid around integer bins.
-double worst_inband_db(const std::vector<double>& y, int fs, double ref_amp) {
-    const std::size_t n = 32768, off = y.size() / 2 - n / 2;
-    double worst = -400;
-    for (int k = 1; k < static_cast<int>(20000.0 * n / fs); k += 1) {
-        double re = 0, im = 0;
-        for (std::size_t i = 0; i < n; i += 1) {
-            const double w = 0.5 - 0.5 * std::cos(2 * kPi * double(i) / double(n - 1));
-            const double ph = 2 * kPi * k * double(i) / double(n);
-            re += w * y[off + i] * std::cos(ph);
-            im -= w * y[off + i] * std::sin(ph);
-        }
-        const double amp = 2 * std::hypot(re, im) / (0.5 * double(n));
-        worst = std::max(worst, 20 * std::log10(std::max(amp, 1e-300) / ref_amp));
+// Level of the component at f under a Blackman-Harris window squared (sidelobes below -180 dB).
+double level_db(const std::vector<double>& y, double f, int fs, double ref_amp) {
+    const std::size_t a = 4000, n = y.size() - 8000;
+    double re = 0, im = 0, norm = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double t = 2 * kPi * double(i) / double(n - 1);
+        const double bh = 0.35875 - 0.48829 * std::cos(t) + 0.14128 * std::cos(2 * t) - 0.01168 * std::cos(3 * t);
+        const double ph = 2 * kPi * std::fmod(f * double(i) / fs, 1.0);
+        re += bh * bh * y[a + i] * std::cos(ph);
+        im -= bh * bh * y[a + i] * std::sin(ph);
+        norm += bh * bh;
     }
-    return worst;
+    return 20 * std::log10(std::max(2 * std::hypot(re, im) / norm, 1e-300) / ref_amp);
 }
 
 Fn res_fn(int taps, double beta, double pass) {
@@ -114,7 +112,9 @@ int main() {
     std::vector<C> cands = {
         {"res q32 (32 taps)", res_fn(32, 9.0, 0.88)},
         {"res q64 (64 taps)", res_fn(64, 12.0, 0.91)},
-        {"res q128 (128 taps)", res_fn(128, 14.0, 0.95)},
+        {"res 128 taps, beta 14 (S4)", res_fn(128, 14.0, 0.95)},
+        {"res 128 taps, beta 15 (default)", res_fn(128, 15.0, 0.95)},
+        {"res 192 taps, beta 15", res_fn(192, 15.0, 0.95)},
         {"libsamplerate SINC_FASTEST", src_fn(SRC_SINC_FASTEST)},
         {"libsamplerate SINC_MEDIUM", src_fn(SRC_SINC_MEDIUM_QUALITY)},
         {"libsamplerate SINC_BEST", src_fn(SRC_SINC_BEST_QUALITY)},
@@ -139,7 +139,7 @@ int main() {
         }
         // Alias
         auto ya = c.fn(tone(23000, 48000, 1.0, amp), 48000, 44100);
-        const double alias = worst_inband_db(ya, 44100, amp);
+        const double alias = level_db(ya, 21100, 44100, amp);
         // CPU: 10 s of audio, 44.1 -> 48
         auto big = tone(997, 44100, 10.0, amp);
         const auto t0 = std::chrono::steady_clock::now();
