@@ -1,0 +1,240 @@
+#include "res/fx/rack.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+
+namespace res::fx {
+
+using dsp::Block;
+using dsp::ParamId;
+
+bool Rack::add(std::unique_ptr<dsp::Effect> effect, SlotState initial, bool pinned_last) {
+    if (!effect || slots_.size() >= kMaxSlots) return false;
+    auto s = std::make_unique<Slot>();
+    s->effect = std::move(effect);
+    s->state = initial;
+    s->state.wet_dry = std::clamp(initial.wet_dry, 0.0, 1.0);
+    s->state.tail_remaining = 0;
+    s->pinned_last = pinned_last;
+    slots_.push_back(std::move(s));
+    return true;
+}
+
+bool Rack::prepare(const dsp::StreamSpec& spec, dsp::Arena& arena) {
+    spec_ = spec;
+    std::stable_partition(slots_.begin(), slots_.end(), [](const auto& s) { return !s->pinned_last; });
+    const std::size_t block = static_cast<std::size_t>(spec.channels) * spec.max_block_frames;
+    dry_ = arena.allocate<double>(block);
+    wet_ = arena.allocate<double>(block);
+    g_ = arena.allocate<double>(spec.max_block_frames);
+    w_ = arena.allocate<double>(spec.max_block_frames);
+    if (!dry_ || !wet_ || !g_ || !w_) return false;
+
+    latency_ = 0;
+    for (auto& sp : slots_) {
+        Slot& s = *sp;
+        if (!s.effect->prepare(spec, arena)) return false;
+        s.latency = s.effect->info().latency_frames;
+        s.tail = s.effect->tail_samples();
+        latency_ += s.latency;
+        s.gain.prepare(spec.sample_rate, kRampMs);
+        s.wet.prepare(spec.sample_rate, kRampMs);
+        s.gain.snap(s.state.bypassed ? 0.0 : 1.0);
+        s.wet.snap(s.state.wet_dry);
+        s.active = !s.state.bypassed;
+        s.running.store(s.active, std::memory_order_relaxed);
+        s.needs_reset = false;
+        s.delay_len = s.latency;
+        s.delay_pos = 0;
+        s.delay = nullptr;
+        if (s.delay_len > 0) {
+            s.delay = arena.allocate<double>(static_cast<std::size_t>(spec.channels) * s.delay_len);
+            s.gdelay = arena.allocate<double>(s.delay_len);
+            if (!s.delay || !s.gdelay) return false;
+            std::fill_n(s.gdelay, s.delay_len, s.gain.current());
+        }
+    }
+    return true;
+}
+
+void Rack::process(Block& block) noexcept {
+    for (auto& s : slots_) process_slot(*s, block);
+}
+
+void Rack::process_slot(Slot& s, Block& block) noexcept {
+    const std::uint32_t n = block.frames();
+    const std::uint32_t chs = std::min(block.channel_count(), spec_.channels);
+
+    // Delays the dry signal in `buf` (or the block itself) by the slot's latency.
+    auto delay_dry = [&](auto channel_ptr) {
+        if (s.delay_len == 0) return;
+        std::uint32_t pos = s.delay_pos;
+        for (std::uint32_t c = 0; c < chs; ++c) {
+            double* line = s.delay + static_cast<std::size_t>(c) * s.delay_len;
+            double* x = channel_ptr(c);
+            pos = s.delay_pos;
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const double out = line[pos];
+                line[pos] = x[i];
+                x[i] = out;
+                if (++pos == s.delay_len) pos = 0;
+            }
+        }
+        s.delay_pos = pos;
+    };
+
+    const bool want = s.gain.current() > 0.0 || s.gain.ramping() || s.state.tail_remaining > 0;
+    if (!want) {
+        // Fully bypassed and silent: skip the effect, keep latency constant.
+        if (s.active) {
+            s.active = false;
+            s.needs_reset = true;
+            s.running.store(false, std::memory_order_relaxed);
+        }
+        delay_dry([&](std::uint32_t c) { return block.channel(c).data(); });
+        if (s.gdelay) std::fill_n(s.gdelay, s.delay_len, 0.0);
+        return;
+    }
+    if (s.needs_reset) {
+        s.effect->reset();
+        s.needs_reset = false;
+    }
+    if (!s.active) {
+        s.active = true;
+        s.running.store(true, std::memory_order_relaxed);
+    }
+
+    const bool steady_full = !s.gain.ramping() && !s.wet.ramping() && s.gain.current() == 1.0 &&
+                             s.wet.current() == 1.0;
+    const auto t0 = metering_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    if (steady_full) {
+        // Common case: on, 100% wet. Process in place, no copies; the dry delay line
+        // still runs so it holds the right history if wet/dry or bypass changes later.
+        if (s.delay_len > 0) {
+            for (std::uint32_t c = 0; c < chs; ++c)
+                std::copy_n(block.channel(c).data(), n, dry_ + static_cast<std::size_t>(c) * n);
+            delay_dry([&](std::uint32_t c) { return dry_ + static_cast<std::size_t>(c) * n; });
+            std::fill_n(s.gdelay, s.delay_len, 1.0);
+        }
+        s.effect->process(block);
+    } else {
+        for (std::uint32_t i = 0; i < n; ++i) {
+            g_[i] = s.gain.next();
+            w_[i] = s.wet.next();
+        }
+        std::array<double*, dsp::kMaxChannels> wet_ptrs{};
+        for (std::uint32_t c = 0; c < chs; ++c) {
+            const double* x = block.channel(c).data();
+            double* d = dry_ + static_cast<std::size_t>(c) * n;
+            double* w = wet_ + static_cast<std::size_t>(c) * n;
+            for (std::uint32_t i = 0; i < n; ++i) {
+                d[i] = x[i];
+                w[i] = x[i] * g_[i];
+            }
+            wet_ptrs[c] = w;
+        }
+        Block wet_block(wet_ptrs.data(), chs, n);
+        s.effect->process(wet_block);
+        delay_dry([&](std::uint32_t c) { return dry_ + static_cast<std::size_t>(c) * n; });
+        // The wet path heard input gain g from `latency` frames ago; use the same for dry.
+        // g_ is reused for that delayed gain (w_ needs no delay: it applies at the output).
+        if (s.gdelay) {
+            std::uint32_t gp = s.delay_pos >= n % s.delay_len ? s.delay_pos - n % s.delay_len
+                                                               : s.delay_pos + s.delay_len - n % s.delay_len;
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const double old = s.gdelay[gp];
+                s.gdelay[gp] = g_[i];
+                g_[i] = old;
+                if (++gp == s.delay_len) gp = 0;
+            }
+        }
+        for (std::uint32_t c = 0; c < chs; ++c) {
+            double* y = block.channel(c).data();
+            const double* d = dry_ + static_cast<std::size_t>(c) * n;
+            const double* w = wet_ + static_cast<std::size_t>(c) * n;
+            for (std::uint32_t i = 0; i < n; ++i) y[i] = (1.0 - w_[i] * g_[i]) * d[i] + w_[i] * w[i];
+        }
+    }
+
+    if (metering_) {
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        const double avg = s.avg_us.load(std::memory_order_relaxed);
+        s.avg_us.store(avg == 0.0 ? us : avg + 0.05 * (us - avg), std::memory_order_relaxed);
+        const double peak = s.peak_us.load(std::memory_order_relaxed) * 0.999; // slow decay
+        s.peak_us.store(std::max(peak, us), std::memory_order_relaxed);
+    }
+
+    // Tail bookkeeping: once the input gain has reached 0, run for tail + latency more frames.
+    if (s.state.bypassed && !s.gain.ramping() && s.gain.current() == 0.0) {
+        if (!s.tail_started) {
+            s.tail_started = true;
+            s.state.tail_remaining = s.tail + s.latency;
+        } else {
+            s.state.tail_remaining = s.state.tail_remaining > n ? s.state.tail_remaining - n : 0;
+        }
+    }
+}
+
+void Rack::set_param(ParamId id, double value) noexcept {
+    const std::size_t slot = id >> kSlotShift;
+    const ParamId local = id & ((1u << kSlotShift) - 1);
+    if (slot >= slots_.size()) return;
+    Slot& s = *slots_[slot];
+    if (local == kBypass) {
+        const bool bypass = value >= 0.5;
+        if (bypass == s.state.bypassed) return;
+        s.state.bypassed = bypass;
+        s.gain.set_target(bypass ? 0.0 : 1.0);
+        if (!bypass) { // back on: the effect continues where it is (reset only if it had stopped)
+            s.state.tail_remaining = 0;
+            s.tail_started = false;
+        }
+        return;
+    }
+    if (local == kWetDry) {
+        s.state.wet_dry = std::clamp(value, 0.0, 1.0);
+        s.wet.set_target(s.state.wet_dry);
+        return;
+    }
+    if (local < kRackFieldBase) s.effect->set_param(local, value);
+}
+
+void Rack::reset() noexcept {
+    for (auto& sp : slots_) {
+        Slot& s = *sp;
+        s.effect->reset();
+        s.gain.snap(s.state.bypassed ? 0.0 : 1.0);
+        s.wet.snap(s.state.wet_dry);
+        s.state.tail_remaining = 0;
+        s.tail_started = false;
+        s.active = !s.state.bypassed;
+        s.needs_reset = false;
+        s.running.store(s.active, std::memory_order_relaxed);
+        if (s.delay) std::fill_n(s.delay, static_cast<std::size_t>(spec_.channels) * s.delay_len, 0.0);
+        if (s.gdelay) std::fill_n(s.gdelay, s.delay_len, s.gain.current());
+        s.delay_pos = 0;
+    }
+}
+
+std::uint32_t Rack::tail_samples() const {
+    std::uint32_t t = 0;
+    for (const auto& s : slots_) t = std::max(t, s->effect->tail_samples());
+    return t;
+}
+
+dsp::EffectInfo Rack::info() const {
+    return {"rack", "Effects rack", {}, {}, 0, latency_};
+}
+
+SlotCost Rack::cost(std::size_t slot) const noexcept {
+    if (slot >= slots_.size()) return {};
+    return {slots_[slot]->avg_us.load(std::memory_order_relaxed), slots_[slot]->peak_us.load(std::memory_order_relaxed)};
+}
+
+bool Rack::running(std::size_t slot) const noexcept {
+    return slot < slots_.size() && slots_[slot]->running.load(std::memory_order_relaxed);
+}
+
+} // namespace res::fx
