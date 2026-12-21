@@ -1,6 +1,6 @@
 # Spike S2: Setting a device's sample rate and bit depth
 
-Owner: Platform Audio. Status: **runs 1-2 done; run 3 (fixed method A) waiting for the new build in the VM.** Not used by the app yet.
+Owner: Platform Audio. Status: **done (run 3, 2026-12-21). Recommendation: method A.** PLT-4 builds on it.
 
 ## Question
 How can Resonance change the shared-mode ("Default Format") sample rate and bit depth that Windows uses for a device, the same setting as Sound control panel > device > Advanced?
@@ -56,8 +56,21 @@ Targets that differ from the current format: VirtualBox HD Audio 44.1 → 48 kHz
 
 Finding: **method B alone is not enough.** The value is stored, the Sound control panel may even show it, but the running audio engine keeps the old format, at least until the endpoint restarts. Restore put the original bytes back in every case.
 
-### Run 3
-_Pending: the fixed build (`resdev` prints whether the engine followed within 2 s) on CABLE Input, standard user and admin, `run-s2-test.cmd 96000 24`._
+### Run 3 (2026-12-21, fixed build, CABLE Input 48 kHz/24 -> 96 kHz/24 and back)
+Same result as standard user and as administrator; no crashes.
 
-## Recommendation (provisional)
-Use **A** behind the `IFormatWriter` interface if run 3 shows it works without admin and the engine follows, with a runtime check (now built in: `engine_followed`) that the stored format actually changed and a fallback to opening the Sound control panel with instructions. Keep **B** only as a fallback combined with an endpoint restart (disable/enable), to be tested only if A fails. Either way the uninstaller restores every format it changed (risk R3, R6).
+| | Write | Engine mix format after (2 s poll) |
+|---|---|---|
+| A. IPolicyConfig, set 96 kHz/24 | succeeded | 96 kHz: **followed** |
+| A. IPolicyConfig, restore | succeeded | 48 kHz: **followed** |
+| B. Property store, set 96 kHz/24 | succeeded | stayed 48 kHz: **did not follow** |
+| B. Property store, restore | succeeded | (engine never left 48 kHz) |
+
+Final `resdev list`: CABLE Input back at 48 kHz/24-bit.
+
+## Recommendation
+Use **A (IPolicyConfig::SetDeviceFormat)** behind `IFormatWriter`. It needs no admin and the audio engine switches at once. Because it is undocumented (risk R3), PLT-4 must:
+- check the interface layout before writing (already built: refuses if IPolicyConfig's mix format disagrees with IAudioClient);
+- confirm the engine followed (already built: `engine_followed`), and otherwise restore and fall back to opening the Sound control panel with instructions;
+- back up the original format and restore it on uninstall (risk R6).
+B is not used: it stores the value but the running engine ignores it.
