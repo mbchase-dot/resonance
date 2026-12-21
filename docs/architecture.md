@@ -130,6 +130,7 @@ The spike documents: which works on Win10 22H2 / Win11 24H2 / 25H2, whether admi
 - **Exclusive / bit-perfect passthrough:** In the APO path this means global bypass (bit-identical wire) plus guidance to use the player's own WASAPI exclusive output. We can't force other apps into exclusive mode; the UI says so.
 - **Bluetooth codec and bitrate:** Windows has no public API for the active A2DP codec that we know of. **SPIKE S3** checks what exists; if nothing, the UI shows "Codec: not reported by Windows" instead of guessing.
 - **Mismatch warning:** compare the stream format apps request (via audio session enumeration, where available) with the endpoint format; show "Windows is resampling" when they differ.
+- **No output device:** when the only output is unplugged, Windows reports *no* default render device (seen on Mason's PC, 2026-12-21). The tray and profile switcher must handle "no device" without errors and re-apply the profile when the device returns (its endpoint ID stayed the same after a replug).
 - **Per-device profiles:** keyed by endpoint ID plus a friendly-name fallback (IDs can change when a USB DAC moves ports).
 
 ---
