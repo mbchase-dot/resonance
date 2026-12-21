@@ -92,7 +92,7 @@ One run, about 3 minutes (estimate; 90 seconds under wine), in the **Resonance-T
 5. When it waits, open `C:\ResonanceS1-run3` in Explorer and double-click `run-s1-user.cmd` (**not** as administrator). It prints "Waiting for the test to start". This is a second, independent proof; the run also works without it.
 6. Press a key in the first window. Play no other sound and do not close the window.
 7. At the end the window shows a box with the result and waits for a key. Read the box before you press one.
-8. Copy `s1-log.txt` and `s1-result.txt` (next to `run-s1.cmd`) out of the VM. The log starts with the SHA-256 of both binaries.
+8. Copy `s1-log.txt` and `s1-result.txt` (next to `run-s1.cmd`) out of the VM. Near the top the log has the SHA-256 of both binaries.
 
 To stop early, press Ctrl+C **once** and wait: the tool cleans up and shows its box first. If Windows then asks "Terminate batch job (Y/N)?", answer N.
 
