@@ -42,6 +42,9 @@ Changes after run 1:
 - `resdev setformat/restore` use a single-threaded COM apartment (what the Sound control panel uses).
 - The test script takes a target format (default 48 kHz/16-bit) so it differs from the current one.
 
+### Root cause of the IPolicyConfig crash (found 2026-12-21)
+Not Windows. The interface was declared inside an anonymous namespace; with nothing in the file deriving from it, GCC (MinGW, -O3) treated every virtual call on it as a pure-virtual call and emitted `__cxa_pure_virtual` instead, falling into garbage (the DEP fault at the exe's own base address seen in the event log). `resdev policy-probe` confirmed the real object from AudioSes.dll answers to the expected IID with a 15-slot vtable. Fix: declare the interface at namespace scope. Lesson for the codebase: COM interfaces we declare ourselves must never be in an anonymous namespace.
+
 ### Run 2
 _Pending._ If the virtual HD Audio device refuses any other format, the next step is a virtual device with more formats inside the VM (needs a driver install in the VM, so it is asked first).
 
