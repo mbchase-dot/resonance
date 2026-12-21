@@ -75,7 +75,7 @@ public:
 // The platform's backend (WASAPI on Windows). Returns nullptr where there is none yet.
 std::unique_ptr<IDeviceBackend> make_platform_backend();
 
-// Candidate formats to probe, per brief section 2.1: 44.1-384 kHz x 16/24/32 int and 32 float.
+// Candidate formats to probe, per brief section 2.1 plus 352.8 kHz (DXD): 44.1-384 kHz x 16/24/32 int and 32 float.
 std::vector<PcmFormat> standard_candidates(std::uint16_t channels);
 
 // Human-readable helpers shared by the console tool and the test UI.

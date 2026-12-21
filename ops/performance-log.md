@@ -9,7 +9,11 @@ Kept by: Head of People. Every closed task card gets one row.
 
 | Date | Agent | Card | Budget | Used | Acceptance | Score | Notes |
 |---|---|---|---|---|---|---|---|
-| — | — | — | — | — | — | — | No cards closed yet (M0). |
+| 2026-12-21 | CEO (acting Architect) | ARC-1 repo skeleton + CI | 15 | ~12 | CI green on Windows MSVC, Linux gcc/clang; OS-header check catches a planted include | ✅ | Took 5 CI rounds to fix toolchain differences (VS generator, doctest, MSVC warning). |
+| 2026-12-21 | CEO (acting Architect) | ARC-2 interface headers | 10 | ~4 | Headers compile in all targets | ✅ | Builders confirm at their first cards. |
+| 2026-12-21 | CEO (acting Platform) | PLT-1 enumeration | 12 | ~5 | Ran on Mason's PC: 52 endpoints, states correct, no crash | ✅ | |
+| 2026-12-21 | CEO (acting Platform) | PLT-2 format probe | 10 | ~3 | MOONRIVER 3: 21 int formats 44.1-384 kHz accepted | ✅ | 352.8 kHz was missing from candidates; added. |
+| 2026-12-21 | CEO (acting Platform) | PLT-3 hot-plug | 8 | ~3 | Pending: needs a real plug/unplug test | — | Output was buffered when redirected; fixed. |
 
 ## Warnings
 

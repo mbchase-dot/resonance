@@ -13,7 +13,7 @@ TEST_CASE("PCM bitrate = rate x bits x channels") {
 
 TEST_CASE("Standard candidates cover every rate and depth in the brief") {
     const auto c = standard_candidates(2);
-    CHECK(c.size() == 7 * 5);
+    CHECK(c.size() == 8 * 5);
     bool has_384_float = false, has_441_16 = false, has_24_in_32 = false;
     for (const auto& f : c) {
         CHECK(f.channels == 2);

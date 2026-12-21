@@ -6,7 +6,7 @@
 namespace res::device {
 
 std::vector<PcmFormat> standard_candidates(std::uint16_t channels) {
-    static constexpr std::array<std::uint32_t, 7> kRates{44100, 48000, 88200, 96000, 176400, 192000, 384000};
+    static constexpr std::array<std::uint32_t, 8> kRates{44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000};
     struct Depth {
         std::uint16_t container, valid;
         SampleType type;
