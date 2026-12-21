@@ -41,10 +41,10 @@ void* operator new(std::size_t n, std::align_val_t a) {
 void operator delete(void* p, std::align_val_t) noexcept { _aligned_free(p); }
 void operator delete(void* p, std::size_t, std::align_val_t) noexcept { _aligned_free(p); }
 #else
+void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 #endif
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
-void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
