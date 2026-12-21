@@ -22,6 +22,8 @@ Kept by: Head of People. Every closed task card gets one row.
 | 2026-12-21 | CEO (acting DSP) | DSP-4 graph + atomic swap | 12 | ~3 | Crossfaded swap, no step above clean slope; old graph freed off rt thread | ✅ | |
 | 2026-12-21 | CEO (acting DSP) | DSP-5 dither | 4 | ~1 | On LSB grid, unbiased, noise 1/4 LSB² | ✅ | |
 | 2026-12-21 | CEO (acting DSP) | DSP-S4 resampler shootout | 10 | ~4 | Report written; own resampler beats libsamplerate BEST on THD+N at 1/7 the CPU | ✅ | |
+| 2026-12-21 | CEO (acting Tech Writer) | TW-1 licenses inventory | 6 | ~1 | Every dependency in the build has a row; unclear data sets flagged (HRTF, AutoEQ data) | ✅ | Architect check: imgui, doctest, MinGW runtime all listed. |
+| 2026-12-21 | CEO (acting QA) | QA-2 M1 device test plan | 6 | ~1 | Covers enumeration, formats, hot-plug, no-device case, S2 writes, with results | ✅ | Two S2 rows pending run 3. |
 
 ## Warnings
 

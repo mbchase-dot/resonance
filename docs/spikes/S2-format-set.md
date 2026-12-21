@@ -1,6 +1,6 @@
 # Spike S2: Setting a device's sample rate and bit depth
 
-Owner: Platform Audio. Status: **prototype built, waiting for a test in the Resonance-Test VM.** Not used by the app yet.
+Owner: Platform Audio. Status: **runs 1-2 done; run 3 (fixed method A) waiting for the new build in the VM.** Not used by the app yet.
 
 ## Question
 How can Resonance change the shared-mode ("Default Format") sample rate and bit depth that Windows uses for a device, the same setting as Sound control panel > device > Advanced?
@@ -45,8 +45,19 @@ Changes after run 1:
 ### Root cause of the IPolicyConfig crash (found 2026-12-21)
 Not Windows. The interface was declared inside an anonymous namespace; with nothing in the file deriving from it, GCC (MinGW, -O3) treated every virtual call on it as a pure-virtual call and emitted `__cxa_pure_virtual` instead, falling into garbage (the DEP fault at the exe's own base address seen in the event log). `resdev policy-probe` confirmed the real object from AudioSes.dll answers to the expected IID with a 15-slot vtable. Fix: declare the interface at namespace scope. Lesson for the codebase: COM interfaces we declare ourselves must never be in an anonymous namespace.
 
-### Run 2
-_Pending._ If the virtual HD Audio device refuses any other format, the next step is a virtual device with more formats inside the VM (needs a driver install in the VM, so it is asked first).
+### Run 2 (2026-12-21, same VM, old build for method A)
+Targets that differ from the current format: VirtualBox HD Audio 44.1 → 48 kHz/16, then VB-Audio Virtual Cable 2.1.5.8 (installed in the VM with Mason's OK; accepts 44.1-192 kHz at 16/24-bit) 48 → 96 kHz/24.
+
+| | Stored format after write | Engine mix format (IAudioClient::GetMixFormat) | Admin needed |
+|---|---|---|---|
+| B on HD Audio | 48 kHz (changed) | stayed 44.1 kHz | No |
+| B on CABLE Input | 96 kHz (changed) | stayed 48 kHz | No |
+| A (old build) | crashed (our bug, see above) | n/a | n/a |
+
+Finding: **method B alone is not enough.** The value is stored, the Sound control panel may even show it, but the running audio engine keeps the old format, at least until the endpoint restarts. Restore put the original bytes back in every case.
+
+### Run 3
+_Pending: the fixed build (`resdev` prints whether the engine followed within 2 s) on CABLE Input, standard user and admin, `run-s2-test.cmd 96000 24`._
 
 ## Recommendation (provisional)
-Use **A** behind the `IFormatWriter` interface if it works without admin, with a runtime check that the stored format actually changed and a fallback to opening the Sound control panel with instructions. Keep **B** only if A breaks. Either way the uninstaller restores every format it changed (risk R3, R6).
+Use **A** behind the `IFormatWriter` interface if run 3 shows it works without admin and the engine follows, with a runtime check (now built in: `engine_followed`) that the stored format actually changed and a fallback to opening the Sound control panel with instructions. Keep **B** only as a fallback combined with an endpoint restart (disable/enable), to be tested only if A fails. Either way the uninstaller restores every format it changed (risk R3, R6).
