@@ -28,5 +28,5 @@ endif()
 
 # doctest 2.4.12 includes <ciso646>, which libstdc++ 15 flags with #warning under C++20.
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  target_compile_options(res_tests PRIVATE -Wno-#warnings)
+  target_compile_options(res_tests PRIVATE "-Wno-#warnings")
 endif()
