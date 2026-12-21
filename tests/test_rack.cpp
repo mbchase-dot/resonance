@@ -227,7 +227,6 @@ TEST_CASE("a pinned limiter always runs last") {
     REQUIRE(g.rack.size() == 3);
     CHECK(static_cast<Tagged&>(g.rack.effect(0)).tag_ == 1);
     CHECK(static_cast<Tagged&>(g.rack.effect(1)).tag_ == 2);
-    CHECK(g.rack.effect(2).info().id == g.rack.effect(2).info().id); // limiter
     CHECK(dynamic_cast<TruePeakLimiter*>(&g.rack.effect(2)) != nullptr);
 }
 
