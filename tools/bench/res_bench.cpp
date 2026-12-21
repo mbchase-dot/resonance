@@ -76,6 +76,52 @@ void setup_peq(ParametricEq& eq, int bands) {
     }
 }
 
+// An EQ that never comes to rest: every band gets new targets every block, and a ramp lasts
+// 20 ms (so blocks must be no longer than that).
+template <typename Eq>
+class Moving final : public Effect {
+public:
+    using Move = void (*)(Eq&, bool up);
+    Moving(std::unique_ptr<Eq> eq, Move move) : eq_(std::move(eq)), move_(move) {}
+    bool prepare(const StreamSpec& spec, Arena& arena) override { return eq_->prepare(spec, arena); }
+    void process(Block& b) noexcept override {
+        up_ = !up_;
+        move_(*eq_, up_);
+        eq_->process(b);
+    }
+    void set_param(ParamId, double) noexcept override {}
+    void reset() noexcept override { eq_->reset(); }
+    std::uint32_t tail_samples() const override { return 0; }
+    EffectInfo info() const override { return eq_->info(); }
+
+private:
+    std::unique_ptr<Eq> eq_;
+    Move move_;
+    bool up_ = false;
+};
+
+template <bool AllFields>
+std::unique_ptr<Effect> make_moving_peq10() {
+    using P = ParametricEq;
+    auto eq = std::make_unique<P>();
+    setup_peq(*eq, 10);
+    return std::make_unique<Moving<P>>(std::move(eq), [](P& e, bool up) {
+        for (int b = 0; b < 10; ++b) {
+            e.set_param(P::param(b, P::kGain), up ? 6.0 : -6.0);
+            if (!AllFields) continue;
+            e.set_param(P::param(b, P::kFreq), 40.0 * std::pow(1.8, b) * (up ? 1.2 : 1.0));
+            e.set_param(P::param(b, P::kQ), up ? 0.8 : 2.0);
+        }
+    });
+}
+
+std::unique_ptr<Effect> make_moving_geq31() {
+    return std::make_unique<Moving<GraphicEq>>(std::make_unique<GraphicEq>(GraphicEq::Layout::ThirtyOneBand),
+                                               [](GraphicEq& g, bool up) {
+                                                   for (ParamId b = 0; b < 31; ++b) g.set_param(b, up ? 6.0 : -6.0);
+                                               });
+}
+
 std::unique_ptr<GraphicEq> make_geq31() {
     auto g = std::make_unique<GraphicEq>(GraphicEq::Layout::ThirtyOneBand);
     for (ParamId b = 0; b < 31; ++b) g->set_param(b, (b % 2) ? 1.0 : -1.0); // every band active
@@ -101,6 +147,9 @@ int main(int argc, char** argv) {
         {"Parametric EQ, 10 bands", [] { auto e = std::make_unique<ParametricEq>(); setup_peq(*e, 10); return e; }},
         {"Parametric EQ, 32 bands", [] { auto e = std::make_unique<ParametricEq>(); setup_peq(*e, 32); return e; }},
         {"Graphic EQ, 31 bands (all non-flat)", [] { return make_geq31(); }},
+        {"PEQ 10, all gains ramping", [] { return make_moving_peq10<false>(); }},
+        {"PEQ 10, freq + gain + Q ramping", [] { return make_moving_peq10<true>(); }},
+        {"GEQ 31, all sliders ramping", [] { return make_moving_geq31(); }},
         {"True-peak limiter", [] { return std::make_unique<TruePeakLimiter>(); }},
         {"Rack: PEQ 10 + GEQ 31 + limiter", [] {
              auto rack = std::make_unique<Rack>();
