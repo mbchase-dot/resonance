@@ -1,85 +1,101 @@
 @echo off
-rem Spike S1, for the Resonance-Test VM ONLY. Must run as administrator.
-rem Installs the -6 dB test APO on the default output (CABLE Input), measures a 1 kHz tone
-rem recorded from "CABLE Output", tries the EFX, MFX and SFX slots in turn, then removes
-rem everything and checks the registry is back to how it was. Log: s1-log.txt next to this file.
-setlocal EnableDelayedExpansion
+rem Spike S1, run 3. For the Resonance-Test VM ONLY. Must run as administrator.
+rem   run-s1.cmd            the whole test (about 3 minutes); log: s1-log.txt next to this file
+rem   run-s1.cmd cleanup    only finish the cleanup of an interrupted run
+rem Needs s1tool.exe, ResonanceS1Apo.dll and run-s1-user.cmd next to it. s1tool does the work:
+rem it refuses to run outside a VM, changes FxProperties of the one device named here, and
+rem puts everything back even if a step fails. See docs/spikes/S1-apo.md, "Run 3 plan".
+setlocal
 cd /d "%~dp0"
-net session >nul 2>&1 || (echo Run this as administrator. & exit /b 1)
-set LOG=%~dp0s1-log.txt
-set CAP=CABLE Output
-set CLSID={6B5E8D2C-7A1F-4C3B-9E4D-52A1B0C7F311}
-set DEST=C:\Program Files\ResonanceS1
-set WORK=C:\s1
-echo Resonance spike S1 > "%LOG%"
+set "OUTPUT_DEVICE=CABLE Input"
+set "INPUT_DEVICE=CABLE Output"
+set "WORK=C:\ResonanceS1-run3"
+set "LOG=%~dp0s1-log.txt"
+net session >nul 2>&1
+if errorlevel 1 goto need_admin
+if not exist "%~dp0s1tool.exe" goto missing
+if not exist "%~dp0ResonanceS1Apo.dll" goto missing
+if not exist "%~dp0run-s1-user.cmd" goto missing
+
+rem First, before anything is written: is this a test VM?
+"%~dp0s1tool.exe" vmcheck
+if errorlevel 1 goto not_a_vm
+
+rem A local folder, because an ordinary user may not see the shared folder this came from.
+if not exist "%WORK%" mkdir "%WORK%"
+copy /y "%~dp0s1tool.exe" "%WORK%\" >nul
+if errorlevel 1 goto cannot_copy
+copy /y "%~dp0ResonanceS1Apo.dll" "%WORK%\" >nul
+if errorlevel 1 goto cannot_copy
+copy /y "%~dp0run-s1-user.cmd" "%WORK%\" >nul
+if errorlevel 1 goto cannot_copy
+
+echo Resonance spike S1, run 3 > "%LOG%"
 echo %DATE% %TIME% >> "%LOG%"
 ver >> "%LOG%"
-if not exist "%WORK%" mkdir "%WORK%"
-copy /y s1tool.exe "%WORK%\" >nul
-copy /y run-s1-user.cmd "%WORK%\" >nul
-del /q "%WORK%\s1-user-log.txt" 2>nul
-pushd "%WORK%"
+certutil -hashfile "%WORK%\ResonanceS1Apo.dll" SHA256 >> "%LOG%" 2>&1
+certutil -hashfile "%WORK%\s1tool.exe" SHA256 >> "%LOG%" 2>&1
 
-echo. >> "%LOG%" & echo ===== devices ===== >> "%LOG%"
-s1tool.exe list >> "%LOG%" 2>&1
-for /f "usebackq delims=" %%G in (`powershell -NoProfile -Command "(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\*\Properties' | Where-Object { $_.'{a45c254e-df1c-4efd-8020-67d146a850e0},2' -like 'CABLE Input*' } | Select-Object -First 1).PSParentPath -replace '^.*\\Render\\','' -replace '\\Properties$',''"`) do set DEVGUID=%%G
-set DEVKEY=HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\!DEVGUID!
-echo CABLE Input key: !DEVKEY! >> "%LOG%"
+rem Whatever an earlier, interrupted run (or runs 1 and 2) left behind.
+echo. >> "%LOG%" & echo ##### cleanup before the run >> "%LOG%"
+"%WORK%\s1tool.exe" cleanup "%OUTPUT_DEVICE%" --yes >> "%LOG%" 2>&1
+set RC=%ERRORLEVEL%
+if not "%RC%"=="0" goto end
+if /i "%~1"=="cleanup" goto end
 
-echo. >> "%LOG%" & echo ===== registry before ===== >> "%LOG%"
-reg export "!DEVKEY!\FxProperties" before-fx.reg /y >> "%LOG%" 2>&1 || echo (no FxProperties key yet) >> "%LOG%"
-reg query "HKLM\SOFTWARE\Classes\CLSID\%CLSID%" >> "%LOG%" 2>&1 || echo (CLSID not registered: good) >> "%LOG%"
+echo. >> "%LOG%" & echo ##### tool self-test and devices >> "%LOG%"
+"%WORK%\s1tool.exe" selftest >> "%LOG%" 2>&1
+set RC=%ERRORLEVEL%
+if not "%RC%"=="0" goto end
+"%WORK%\s1tool.exe" list >> "%LOG%" 2>&1
 
-echo. >> "%LOG%" & echo ===== baseline tone (no APO) ===== >> "%LOG%"
-s1tool.exe tone default "%CAP%" 4 >> "%LOG%" 2>&1
+echo.
+echo Optional second proof: before you press a key here, double-click
+echo     %WORK%\run-s1-user.cmd
+echo in Explorer (NOT as administrator). It waits for the test and reads along.
+pause
 
-echo. >> "%LOG%" & echo ===== install DLL + register ===== >> "%LOG%"
-if not exist "%DEST%" mkdir "%DEST%"
-copy /y "%~dp0ResonanceS1Apo.dll" "%DEST%\" >> "%LOG%" 2>&1
-if not exist C:\ProgramData\ResonanceS1 mkdir C:\ProgramData\ResonanceS1
-icacls C:\ProgramData\ResonanceS1 /grant "*S-1-5-19:(OI)(CI)M" >> "%LOG%" 2>&1
-del /q C:\ProgramData\ResonanceS1\apo.log 2>nul
-regsvr32 /s "%DEST%\ResonanceS1Apo.dll"
-echo regsvr32 exit code !ERRORLEVEL! >> "%LOG%"
+echo Running, about 3 minutes. Do not close this window.
+echo. >> "%LOG%" & echo ##### run 3 >> "%LOG%"
+"%WORK%\s1tool.exe" run3 "%OUTPUT_DEVICE%" "%INPUT_DEVICE%" --yes >> "%LOG%" 2>&1
+set RC=%ERRORLEVEL%
+echo run3 exit code %RC% >> "%LOG%"
 
-for %%M in (efx mfx sfx) do (
-  echo. >> "%LOG%" & echo ===== slot %%M: attach ===== >> "%LOG%"
-  s1tool.exe attach default %%M --yes >> "%LOG%" 2>&1
-  call :restart_audio
-  s1tool.exe tone default "%CAP%" 4 >> "%LOG%" 2>&1
-  s1tool.exe status >> "%LOG%" 2>&1
-  echo slot %%M >> "%WORK%\s1-user-log.txt"
-  runas /trustlevel:0x20000 "%WORK%\run-s1-user.cmd"
-  timeout /t 5 /nobreak >nul
-  echo --- apo.log --- >> "%LOG%"
-  type C:\ProgramData\ResonanceS1\apo.log >> "%LOG%" 2>nul
-  del /q C:\ProgramData\ResonanceS1\apo.log 2>nul
-  echo. >> "%LOG%" & echo ===== slot %%M: detach ===== >> "%LOG%"
-  s1tool.exe detach default --yes >> "%LOG%" 2>&1
-  call :restart_audio
-)
+rem Normally there is nothing left to do. If s1tool itself crashed, this puts everything back.
+echo. >> "%LOG%" & echo ##### cleanup after the run >> "%LOG%"
+"%WORK%\s1tool.exe" cleanup "%OUTPUT_DEVICE%" --yes >> "%LOG%" 2>&1
+if errorlevel 1 set RC=3
 
-echo. >> "%LOG%" & echo ===== uninstall ===== >> "%LOG%"
-regsvr32 /s /u "%DEST%\ResonanceS1Apo.dll"
-echo regsvr32 /u exit code !ERRORLEVEL! >> "%LOG%"
-call :restart_audio
-del /q "%DEST%\ResonanceS1Apo.dll" >> "%LOG%" 2>&1
-rmdir "%DEST%" >> "%LOG%" 2>&1
-s1tool.exe tone default "%CAP%" 4 >> "%LOG%" 2>&1
+echo. >> "%LOG%" & echo ##### audio engine crashes and blocked DLLs in the last 15 minutes >> "%LOG%"
+wevtutil qe Application /rd:true /c:20 /f:text "/q:*[System[Provider[@Name='Application Error'] and TimeCreated[timediff(@SystemTime) <= 900000]]]" >> "%LOG%" 2>&1
+wevtutil qe Microsoft-Windows-CodeIntegrity/Operational /rd:true /c:20 /f:text "/q:*[System[TimeCreated[timediff(@SystemTime) <= 900000]]]" >> "%LOG%" 2>&1
 
-echo. >> "%LOG%" & echo ===== registry after ===== >> "%LOG%"
-reg export "!DEVKEY!\FxProperties" after-fx.reg /y >> "%LOG%" 2>&1 || echo (no FxProperties key) >> "%LOG%"
-if exist before-fx.reg (fc /b before-fx.reg after-fx.reg >> "%LOG%" 2>&1) else (if exist after-fx.reg (echo DIFFERENT: FxProperties key exists now but did not before >> "%LOG%") else (echo SAME: no FxProperties key before or after >> "%LOG%"))
-reg query "HKLM\SOFTWARE\Classes\CLSID\%CLSID%" >> "%LOG%" 2>&1 && echo DIFFERENT: CLSID still registered >> "%LOG%" || echo SAME: CLSID gone >> "%LOG%"
-reg query "HKLM\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\%CLSID%" >> "%LOG%" 2>&1 && echo DIFFERENT: APO entry still there >> "%LOG%" || echo SAME: APO entry gone >> "%LOG%"
-echo. >> "%LOG%" & echo ===== shared memory from a standard (non-admin) user ===== >> "%LOG%"
-type "%WORK%\s1-user-log.txt" >> "%LOG%" 2>nul
-popd
-echo Done. Results are in %LOG%.
-exit /b 0
+echo. >> "%LOG%" & echo ##### run-s1-user.cmd, if it was started by hand >> "%LOG%"
+if exist "%WORK%\s1-user-log.txt" type "%WORK%\s1-user-log.txt" >> "%LOG%"
+if not exist "%WORK%\s1-user-log.txt" echo not started >> "%LOG%"
 
-:restart_audio
-net stop audiosrv /y >nul 2>&1
-net start audiosrv >nul 2>&1
-timeout /t 3 /nobreak >nul
-exit /b 0
+:end
+if "%RC%"=="3" goto not_clean
+del /q "%WORK%\s1tool.exe" "%WORK%\ResonanceS1Apo.dll" "%WORK%\run-s1-user.cmd" "%WORK%\s1-user-log.txt" 2>nul
+rmdir "%WORK%" 2>nul
+goto done
+:not_clean
+echo NOT EVERYTHING WAS PUT BACK. Run: run-s1.cmd cleanup   or roll the VM back to its snapshot.
+:done
+echo Done, code %RC%. 0: all steps ran and everything is back. 1: refused, nothing changed.
+echo 2: a step could not run, everything is back. 3: cleanup failed.
+echo Results: %LOG%
+exit /b %RC%
+
+:need_admin
+echo Run this as administrator.
+exit /b 1
+:missing
+echo s1tool.exe, ResonanceS1Apo.dll and run-s1-user.cmd must be next to this file.
+exit /b 1
+:not_a_vm
+echo Not a test VM. Nothing was changed.
+exit /b 1
+:cannot_copy
+echo Cannot write to %WORK%. No audio setting was changed.
+exit /b 1
