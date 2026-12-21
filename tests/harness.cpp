@@ -86,4 +86,27 @@ double null_residual_dbfs(dsp::Effect& a, dsp::Effect& b, const dsp::StreamSpec&
     return peak == 0 ? -400.0 : 20 * std::log10(peak);
 }
 
+double tone_level_db(const std::vector<double>& x, double f, double fs) {
+    auto i0 = [](double v) { // modified Bessel function by its power series
+        double sum = 1.0, term = 1.0;
+        for (int k = 1; k < 200 && term > sum * 1e-18; ++k) {
+            term *= (v / (2.0 * k)) * (v / (2.0 * k));
+            sum += term;
+        }
+        return sum;
+    };
+    const double n1 = static_cast<double>(x.size()) - 1.0;
+    double re = 0, im = 0, norm = 0;
+    for (std::size_t n = 0; n < x.size(); ++n) {
+        const double r = 2.0 * static_cast<double>(n) / n1 - 1.0;
+        const double w = i0(30.0 * std::sqrt(std::max(0.0, 1.0 - r * r)));
+        const double turns = f * static_cast<double>(n) / fs;
+        const double ph = 2 * std::numbers::pi * (turns - std::floor(turns));
+        re += w * x[n] * std::cos(ph);
+        im -= w * x[n] * std::sin(ph);
+        norm += w;
+    }
+    return 20 * std::log10(std::max(2.0 * std::hypot(re, im) / norm, 1e-30));
+}
+
 } // namespace res::test
