@@ -168,6 +168,26 @@ private:
         r.hresult = hr;
         r.after = parse(read_format_bytes(dev.get()));
         r.ok = SUCCEEDED(hr);
+        // The stored value changing is not enough: check that the running audio engine follows.
+        if (r.ok && r.after) {
+            for (int i = 0; i < 20; ++i) {
+                ComPtr<IMMDevice> fresh;
+                ComPtr<IAudioClient> client;
+                WAVEFORMATEX* m = nullptr;
+                if (SUCCEEDED(enumerator_->GetDevice(wid.c_str(), fresh.put())) &&
+                    SUCCEEDED(fresh->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                              reinterpret_cast<void**>(client.put()))) &&
+                    SUCCEEDED(client->GetMixFormat(&m))) {
+                    r.engine_after = from_waveformat(m);
+                    CoTaskMemFree(m);
+                }
+                if (r.engine_after && r.engine_after->sample_rate == r.after->sample_rate) {
+                    r.engine_followed = true;
+                    break;
+                }
+                Sleep(100);
+            }
+        }
         r.message = std::string(to_string(method)) + (r.ok ? ": write succeeded" : ": write failed: ") +
                     (r.ok ? "" : hr_text(hr));
         return r;

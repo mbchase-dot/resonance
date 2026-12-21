@@ -24,6 +24,8 @@ struct WriteResult {
     std::string message;               // human-readable outcome
     std::optional<PcmFormat> before;   // device format read back before the write
     std::optional<PcmFormat> after;    // device format read back after the write
+    std::optional<PcmFormat> engine_after; // engine mix format after the write (polled up to 2 s)
+    bool engine_followed = false;      // engine mix sample rate matches the new device format
     std::vector<std::uint8_t> backup;  // raw WAVEFORMATEX(TENSIBLE) bytes of the original format
 };
 

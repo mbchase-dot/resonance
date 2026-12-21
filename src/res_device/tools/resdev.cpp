@@ -148,6 +148,9 @@ void print_write(const WriteResult& r) {
     std::printf("%s\n", r.message.c_str());
     std::printf("  before: %s\n", r.before ? describe(*r.before).c_str() : "(unreadable)");
     std::printf("  after:  %s\n", r.after ? describe(*r.after).c_str() : "(unreadable)");
+    if (r.ok)
+        std::printf("  engine: %s (%s)\n", r.engine_after ? describe(*r.engine_after).c_str() : "(unreadable)",
+                    r.engine_followed ? "FOLLOWED the change" : "did NOT follow within 2 s");
 }
 
 int cmd_setformat(IDeviceBackend& b, int argc, char** argv) {
