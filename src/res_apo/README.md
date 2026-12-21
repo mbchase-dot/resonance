@@ -1,1 +1,1 @@
-The system-wide sAPO DLL. Nothing is built here until spike S1 (docs/architecture.md section 10) is approved. Loading it changes system audio and needs admin rights, so it is tested in the Resonance-Test VM first.
+The system-wide sAPO DLL. The product APO comes in M3. What is here now is spike S1: a test APO (-6 dB) and `s1tool`, which attaches it, measures, and puts everything back. Both are for the Resonance-Test VM only; `s1tool run3` refuses to run anywhere else. Results and the current test plan: docs/spikes/S1-apo.md.

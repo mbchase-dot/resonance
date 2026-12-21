@@ -113,10 +113,37 @@ template <> inline const IID& iid_of<IResAudioProcessingObjectConfiguration>() {
 template <> inline const IID& iid_of<IResAudioSystemEffects>() { static const IID v = {0x5FA00F27, 0xADD6, 0x499a, {0x8A, 0x9D, 0x6B, 0x98, 0x52, 0x1F, 0xA7, 0x5B}}; return v; }
 template <> inline const IID& iid_of<IResAudioSystemEffects2>() { static const IID v = {0xBAFE99D2, 0x7436, 0x44CE, {0x9E, 0x0E, 0x4D, 0x89, 0xAF, 0xBF, 0xFF, 0x56}}; return v; }
 
+// What the audio engine passes to IAudioProcessingObject::Initialize for an APO that
+// implements IAudioSystemEffects2 (audioenginebaseapo.idl, APOInitSystemEffects2).
+struct ApoInitSystemEffects2 {
+    UINT32 cbSize;
+    CLSID clsid;
+    void* pAPOEndpointProperties;
+    void* pAPOSystemEffectsProperties;
+    void* pReserved;
+    void* pDeviceCollection;
+    UINT nSoftwareIoDeviceInCollection;
+    UINT nSoftwareIoConnectorIndex;
+    GUID AudioProcessingMode;
+    BOOL InitializeForDiscoveryOnly;
+};
+static_assert(sizeof(ApoInitSystemEffects2) == 88 || sizeof(void*) != 8, "must match the SDK layout on x64");
+
+// One mailbox per kind of reader. A user process writes `value`; the APO copies it back as
+// value ^ kEchoKey, so a correct echo can only come from the APO.
+struct S1Mailbox {
+    volatile LONG value;
+    volatile LONG echo;
+    volatile LONG64 echo_at_call; // process_calls when the APO first saw this value
+};
+
 // Shared-memory block the S1 test APO publishes (spike S1: can audiodg's APO create a
-// section that a normal user process can open?).
+// section that a normal user process can open, read and write?).
 struct S1Shared {
     static constexpr UINT32 kMagic = 0x31535252; // "RRS1"
+    static constexpr UINT32 kVersion = 2;
+    static constexpr LONG kEchoKey = 0x5A5AA5A5;
+    static constexpr UINT32 kMailboxes = 3; // 0: child of s1tool run3, 1: low-integrity check, 2: started by hand
     UINT32 magic;
     UINT32 version;
     DWORD pid;
@@ -130,9 +157,25 @@ struct S1Shared {
     float last_peak_out;
     float gain;
     UINT32 reserved;
+    S1Mailbox mail[kMailboxes];
 };
+static_assert(sizeof(S1Shared) == 64 + 16 * S1Shared::kMailboxes, "the layout is shared between two binaries");
 
 inline constexpr wchar_t kS1SectionGlobal[] = L"Global\\ResonanceS1";
+
+// Access rights on the section, written out because each bit is a decision
+// (docs/spikes/S1-apo.md, "Who may open the section").
+//   kS1OwnerAccess: what CreateFileMapping(PAGE_READWRITE) asks for when the section already
+//     exists, i.e. what a second APO instance needs: standard rights, query, map read, map write.
+//   kS1UserAccess: map read, map write, and read the security descriptor. No WRITE_DAC,
+//     WRITE_OWNER, DELETE, execute or resize.
+inline constexpr DWORD kS1OwnerAccess = 0xF0007;
+inline constexpr DWORD kS1UserAccess = 0x20006;
+//   LS = LocalService, the account audiodg.exe runs as. IU = users logged on at this PC
+//   (not Everyone, not network logons, not services; app containers need their own ACE).
+//   Label: medium, no write-up, so low-integrity processes of the same user cannot write.
+inline constexpr wchar_t kS1Dacl[] = L"D:P(A;;0xf0007;;;LS)(A;;0x20006;;;IU)";
+inline constexpr wchar_t kS1Label[] = L"S:(ML;;NW;;;ME)";
 
 // {6B5E8D2C-7A1F-4C3B-9E4D-52A1B0C7F311}
 inline constexpr CLSID kS1Clsid = {0x6b5e8d2c, 0x7a1f, 0x4c3b, {0x9e, 0x4d, 0x52, 0xa1, 0xb0, 0xc7, 0xf3, 0x11}};
