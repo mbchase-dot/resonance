@@ -62,35 +62,21 @@ class S1Apo final : public IResAudioProcessingObject,
                     public IResAudioProcessingObjectConfiguration,
                     public IResAudioSystemEffects2 {
 public:
-    S1Apo() { g_objects.fetch_add(1); }
+    // The audio engine creates APOs aggregated (it passes an outer IUnknown), so this
+    // object implements COM aggregation: a non-delegating inner IUnknown, and public
+    // IUnknown methods that delegate to the outer object (or to the inner one when not
+    // aggregated).
+    explicit S1Apo(IUnknown* outer) : inner_(this), outer_(outer ? outer : &inner_) { g_objects.fetch_add(1); }
     ~S1Apo() {
         close_section();
         g_objects.fetch_sub(1);
     }
+    IUnknown* inner() noexcept { return &inner_; }
 
-    // IUnknown
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        if (IsEqualIID(iid, IID_IUnknown) || IsEqualIID(iid, iid_of<IResAudioProcessingObject>()))
-            *out = static_cast<IResAudioProcessingObject*>(this);
-        else if (IsEqualIID(iid, iid_of<IResAudioProcessingObjectRT>()))
-            *out = static_cast<IResAudioProcessingObjectRT*>(this);
-        else if (IsEqualIID(iid, iid_of<IResAudioProcessingObjectConfiguration>()))
-            *out = static_cast<IResAudioProcessingObjectConfiguration*>(this);
-        else if (IsEqualIID(iid, iid_of<IResAudioSystemEffects>()) || IsEqualIID(iid, iid_of<IResAudioSystemEffects2>()))
-            *out = static_cast<IResAudioSystemEffects2*>(this);
-        else
-            return E_NOINTERFACE;
-        AddRef();
-        return S_OK;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(refs_.fetch_add(1) + 1); }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const long r = refs_.fetch_sub(1) - 1;
-        if (r == 0) delete this;
-        return static_cast<ULONG>(r);
-    }
+    // IUnknown (delegating)
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override { return outer_->QueryInterface(iid, out); }
+    ULONG STDMETHODCALLTYPE AddRef() override { return outer_->AddRef(); }
+    ULONG STDMETHODCALLTYPE Release() override { return outer_->Release(); }
 
     // IAudioProcessingObject
     HRESULT STDMETHODCALLTYPE Reset() override { return S_OK; }
@@ -217,6 +203,40 @@ public:
     }
 
 private:
+    struct Inner final : public IUnknown {
+        explicit Inner(S1Apo* o) : self(o) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override { return self->nd_query(iid, out); }
+        ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(self->refs_.fetch_add(1) + 1); }
+        ULONG STDMETHODCALLTYPE Release() override {
+            const long r = self->refs_.fetch_sub(1) - 1;
+            if (r == 0) delete self;
+            return static_cast<ULONG>(r);
+        }
+        S1Apo* self;
+    };
+
+    HRESULT nd_query(REFIID iid, void** out) {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (IsEqualIID(iid, IID_IUnknown)) {
+            *out = &inner_;
+            inner_.AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(iid, iid_of<IResAudioProcessingObject>()))
+            *out = static_cast<IResAudioProcessingObject*>(this);
+        else if (IsEqualIID(iid, iid_of<IResAudioProcessingObjectRT>()))
+            *out = static_cast<IResAudioProcessingObjectRT*>(this);
+        else if (IsEqualIID(iid, iid_of<IResAudioProcessingObjectConfiguration>()))
+            *out = static_cast<IResAudioProcessingObjectConfiguration*>(this);
+        else if (IsEqualIID(iid, iid_of<IResAudioSystemEffects>()) || IsEqualIID(iid, iid_of<IResAudioSystemEffects2>()))
+            *out = static_cast<IResAudioSystemEffects2*>(this);
+        else
+            return E_NOINTERFACE;
+        AddRef(); // through the outer object, as COM aggregation requires
+        return S_OK;
+    }
+
     static constexpr float kGain = 0.50118723f; // -6 dB
 
     HRESULT check_format(IResAudioMediaType* opposite, IResAudioMediaType* requested, IResAudioMediaType** supported,
@@ -278,6 +298,8 @@ private:
     }
 
     std::atomic<long> refs_{1};
+    Inner inner_;
+    IUnknown* outer_;
     bool locked_ = false;
     UINT32 channels_ = 2;
     UINT32 rate_ = 48000;
@@ -302,12 +324,23 @@ public:
     HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown* outer, REFIID iid, void** out) override {
         if (!out) return E_POINTER;
         *out = nullptr;
-        if (outer) return CLASS_E_NOAGGREGATION;
-        auto* apo = new (std::nothrow) S1Apo();
+        wchar_t iid_text[64] = L"?";
+        StringFromGUID2(iid, iid_text, 64);
+        if (outer && !IsEqualIID(iid, IID_IUnknown)) {
+            s1_log(L"CreateInstance(aggregated, %ls) -> CLASS_E_NOAGGREGATION (COM rule)", iid_text);
+            return CLASS_E_NOAGGREGATION;
+        }
+        auto* apo = new (std::nothrow) S1Apo(outer);
         if (!apo) return E_OUTOFMEMORY;
-        const HRESULT hr = apo->QueryInterface(iid, out);
-        apo->Release();
-        s1_log(L"CreateInstance -> 0x%08lX", static_cast<unsigned long>(hr));
+        HRESULT hr = S_OK;
+        if (outer) {
+            *out = apo->inner(); // starts with one reference, owned by the outer object
+        } else {
+            hr = apo->inner()->QueryInterface(iid, out);
+            apo->inner()->Release();
+        }
+        s1_log(L"CreateInstance(%ls, %ls) -> 0x%08lX", outer ? L"aggregated" : L"plain", iid_text,
+               static_cast<unsigned long>(hr));
         return hr;
     }
     HRESULT STDMETHODCALLTYPE LockServer(BOOL lock) override {
