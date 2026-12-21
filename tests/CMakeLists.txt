@@ -19,6 +19,7 @@ add_executable(res_tests
   test_limiter.cpp
   test_geq_dither.cpp
   test_graph.cpp
+  test_resampler.cpp
 )
 target_link_libraries(res_tests PRIVATE res_dsp res_fx res_spatial res_ipc res_device doctest::doctest)
 res_set_warnings(res_tests)

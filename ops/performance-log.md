@@ -16,6 +16,12 @@ Kept by: Head of People. Every closed task card gets one row.
 | 2026-12-21 | CEO (acting Platform) | PLT-3 hot-plug | 8 | ~4 | Mason unplugged/replugged MOONRIVER 3: state + default events within 33 ms; same endpoint id after replug | ✅ | Output was buffered when redirected; fixed. |
 
 | 2026-12-21 | CEO (acting UI) | UI-S5 toolkit spike + UI-1 test window | 10 + 10 | ~8 | Idle 2.5 MB private / 14 MB WS; warm start 34 ms; window frees memory on close | ✅ | Graceful quit bug and cut-off columns found on hardware; fixed. |
+| 2026-12-21 | CEO (acting DSP) | DSP-1 parametric EQ | 20 | ~8 | Analytic vs processed within 0.05 dB at 44.1-192 kHz; no clicks; null test | ✅ | Tests caught a wrong Butterworth pole angle for odd orders before merge. |
+| 2026-12-21 | CEO (acting DSP) | DSP-2 graphic EQ | 6 | ~2 | ISO centres, centre gain ±0.002 dB, flat = bit-identical | ✅ | |
+| 2026-12-21 | CEO (acting DSP) | DSP-3 true-peak limiter | 12 | ~4 | Independent 8x TP meter ≤ ceiling +0.1 dB; no sample over ceiling | ✅ | Detection delay alignment fixed during development. |
+| 2026-12-21 | CEO (acting DSP) | DSP-4 graph + atomic swap | 12 | ~3 | Crossfaded swap, no step above clean slope; old graph freed off rt thread | ✅ | |
+| 2026-12-21 | CEO (acting DSP) | DSP-5 dither | 4 | ~1 | On LSB grid, unbiased, noise 1/4 LSB² | ✅ | |
+| 2026-12-21 | CEO (acting DSP) | DSP-S4 resampler shootout | 10 | ~4 | Report written; own resampler beats libsamplerate BEST on THD+N at 1/7 the CPU | ✅ | |
 
 ## Warnings
 
