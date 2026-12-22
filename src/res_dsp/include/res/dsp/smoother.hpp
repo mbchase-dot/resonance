@@ -33,9 +33,19 @@ public:
         return current_;
     }
 
+    // Same as calling next() `frames` times. frames must not exceed remaining() while ramping.
+    void advance(std::uint32_t frames) noexcept {
+        if (remaining_ == 0) return;
+        current_ += step_ * static_cast<double>(frames);
+        remaining_ -= frames;
+        if (remaining_ == 0) current_ = target_;
+    }
+
     bool ramping() const noexcept { return remaining_ > 0; }
     double current() const noexcept { return current_; }
     double target() const noexcept { return target_; }
+    std::uint32_t remaining() const noexcept { return remaining_; }       // frames left in the ramp
+    double step() const noexcept { return remaining_ > 0 ? step_ : 0.0; } // change per frame
 
 private:
     double current_ = 0.0;

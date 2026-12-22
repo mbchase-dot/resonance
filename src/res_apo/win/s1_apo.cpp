@@ -5,10 +5,10 @@
 // with a normal user process?" (docs/spikes/S1-apo.md).
 
 #include "apo_abi.hpp"
+#include "s1_security.hpp"
 
 #include <ks.h>
 #include <ksmedia.h>
-#include <sddl.h>
 
 #include <atomic>
 #include <cmath>
@@ -47,6 +47,40 @@ void s1_log(const wchar_t* fmt, ...) {
     DWORD written = 0;
     if (n > 1) WriteFile(f, utf8, static_cast<DWORD>(n - 1), &written, nullptr);
     CloseHandle(f);
+}
+
+const wchar_t* mode_name(const GUID& g) {
+    static const struct {
+        GUID id;
+        const wchar_t* name;
+    } modes[] = {
+        {{0xc18e2f7e, 0x933d, 0x4965, {0xb7, 0xd1, 0x1e, 0xef, 0x22, 0x8d, 0x2a, 0xf3}}, L"DEFAULT"},
+        {{0x9e90ea20, 0xb493, 0x4fd1, {0xa1, 0xa8, 0x7e, 0x13, 0x61, 0xa9, 0x56, 0xcf}}, L"RAW"},
+        {{0x98951333, 0xb9cd, 0x48b1, {0xa0, 0xa3, 0xff, 0x40, 0x68, 0x2d, 0x73, 0xf7}}, L"COMMUNICATIONS"},
+        {{0x4780004e, 0x7133, 0x41d8, {0x8c, 0x74, 0x66, 0x0d, 0xad, 0xd2, 0xc0, 0xee}}, L"MEDIA"},
+        {{0xb26feb0d, 0xec94, 0x477c, {0x94, 0x94, 0xd1, 0xab, 0x8e, 0x75, 0x3f, 0x6e}}, L"MOVIE"},
+        {{0x9cf2a70b, 0xf377, 0x403b, {0xbd, 0x6b, 0x36, 0x08, 0x63, 0xe0, 0x35, 0x5c}}, L"NOTIFICATION"},
+    };
+    for (const auto& m : modes)
+        if (IsEqualGUID(g, m.id)) return m.name;
+    return L"other";
+}
+
+// Logs once per process who this process is: the shared-memory question depends on it.
+void log_own_token() noexcept {
+    static std::atomic<bool> done{false};
+    if (done.exchange(true)) return;
+    try {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+            s1_log(L"own token: cannot open (error %lu)", GetLastError());
+            return;
+        }
+        for (const std::wstring& line : s1::describe_token(token, false)) s1_log(L"own token: %ls", line.c_str());
+        CloseHandle(token);
+    } catch (...) {
+        s1_log(L"own token: out of memory");
+    }
 }
 
 bool is_float32(IResAudioMediaType* t) {
@@ -94,7 +128,13 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Initialize(UINT32 cb, BYTE* data) override {
-        s1_log(L"Initialize(cbDataSize=%u, data=%ls)", cb, data ? L"yes" : L"null");
+        if (data && cb == sizeof(ApoInitSystemEffects2)) {
+            const auto* init = reinterpret_cast<const ApoInitSystemEffects2*>(data);
+            s1_log(L"[%p] Initialize: mode %ls, %ls", static_cast<void*>(this), mode_name(init->AudioProcessingMode),
+                   init->InitializeForDiscoveryOnly ? L"for discovery only" : L"for streaming");
+        } else {
+            s1_log(L"[%p] Initialize: cbDataSize=%u, data=%ls", static_cast<void*>(this), cb, data ? L"yes" : L"null");
+        }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE IsInputFormatSupported(IResAudioMediaType* opposite, IResAudioMediaType* requested,
@@ -121,8 +161,9 @@ public:
         auto* src = reinterpret_cast<float*>(i.pBuffer);
         auto* dst = reinterpret_cast<float*>(o.pBuffer);
         if (shared_) {
-            InterlockedIncrement64(&shared_->process_calls);
+            const LONG64 call = InterlockedIncrement64(&shared_->process_calls);
             InterlockedAdd64(&shared_->frames, frames);
+            answer_mail(call);
         }
         if (i.u32BufferFlags == BUFFER_SILENT) {
             if (shared_) InterlockedIncrement64(&shared_->silent_calls);
@@ -166,14 +207,18 @@ public:
             shared_->sample_rate = rate_;
             shared_->lock_count++;
         }
-        s1_log(L"LockForProcess: %u ch, %u Hz, float=%d, max frames %u, shared memory %ls", channels_, rate_,
-               is_float32(in[0]->pFormat) ? 1 : 0, in[0]->u32MaxFrameCount, section_status_);
+        s1_log(L"[%p] LockForProcess: %u ch, %u Hz, float=%d, max frames %u, shared memory %ls", static_cast<void*>(this),
+               channels_, rate_, is_float32(in[0]->pFormat) ? 1 : 0, in[0]->u32MaxFrameCount, section_status_);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE UnlockForProcess() override {
         if (!locked_) return kApoErrNotLocked;
         locked_ = false;
-        s1_log(L"UnlockForProcess");
+        s1_log(L"[%p] UnlockForProcess", static_cast<void*>(this));
+        for (UINT32 i = 0; i < S1Shared::kMailboxes; ++i)
+            if (mail_seen_[i])
+                s1_log(L"[%p] user process wrote 0x%08lX in mailbox %u; read back here at process call %lld", static_cast<void*>(this),
+                       static_cast<unsigned long>(mail_seen_[i]), i, static_cast<long long>(mail_call_[i]));
         return S_OK;
     }
 
@@ -260,35 +305,82 @@ private:
         return S_OK;
     }
 
+    // Real-time thread: copies new values from the user process back, transformed.
+    void answer_mail(LONG64 call) noexcept {
+        for (UINT32 i = 0; i < S1Shared::kMailboxes; ++i) {
+            const LONG v = shared_->mail[i].value; // aligned 32-bit read: atomic on x64
+            if (v == mail_seen_[i]) continue;
+            mail_seen_[i] = v;
+            mail_call_[i] = call;
+            InterlockedExchange64(&shared_->mail[i].echo_at_call, call);
+            InterlockedExchange(&shared_->mail[i].echo, v ^ S1Shared::kEchoKey);
+        }
+    }
+
+    // Creates the section with the DACL and label from apo_abi.hpp. A process may not set a
+    // label above its own integrity level; if that is why it fails, the section is created
+    // without one (Windows then treats it as medium).
+    HANDLE create_section(DWORD& err) {
+        for (const bool with_label : {true, false}) {
+            wchar_t sddl[128];
+            std::swprintf(sddl, 128, L"%ls%ls", kS1Dacl, with_label ? kS1Label : L"");
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+                err = GetLastError();
+                return nullptr;
+            }
+            SECURITY_ATTRIBUTES sa{sizeof sa, sd, FALSE};
+            HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(S1Shared), kS1SectionGlobal);
+            err = GetLastError();
+            LocalFree(sd);
+            if (h) return h;
+            s1_log(L"CreateFileMapping(%ls) with %ls failed: Win32 error %lu", kS1SectionGlobal, sddl, err);
+            if (err != ERROR_PRIVILEGE_NOT_HELD) return nullptr;
+        }
+        return nullptr;
+    }
+
     void open_section() {
         if (shared_) return;
-        // SYSTEM, LocalService and admins: full; interactive users: read/write. Low mandatory
-        // label with no-write-up, so a medium-integrity user process may write.
-        PSECURITY_DESCRIPTOR sd = nullptr;
-        const wchar_t* sddl = L"D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;LW)";
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
-            std::swprintf(section_status_, 96, L"FAILED (SDDL, error %lu)", GetLastError());
-            return;
-        }
-        SECURITY_ATTRIBUTES sa{sizeof sa, sd, FALSE};
-        section_ = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(S1Shared), kS1SectionGlobal);
-        const DWORD err = GetLastError();
-        LocalFree(sd);
+        log_own_token();
+        DWORD err = 0;
+        section_ = create_section(err);
         if (!section_) {
-            std::swprintf(section_status_, 96, L"FAILED (Global\\ResonanceS1, error %lu)", err);
+            std::swprintf(section_status_, 96, L"FAILED (%ls, error %lu)", kS1SectionGlobal, err);
             return;
         }
-        shared_ = static_cast<S1Shared*>(MapViewOfFile(section_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(S1Shared)));
+        shared_ = static_cast<S1Shared*>(MapViewOfFile(section_, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(S1Shared)));
         if (!shared_) {
             std::swprintf(section_status_, 96, L"FAILED (map, error %lu)", GetLastError());
             return;
         }
-        if (err != ERROR_ALREADY_EXISTS) ZeroMemory(shared_, sizeof(S1Shared));
+        const bool reused = err == ERROR_ALREADY_EXISTS;
+        if (!reused) ZeroMemory(shared_, sizeof(S1Shared));
         shared_->magic = S1Shared::kMagic;
-        shared_->version = 1;
+        shared_->version = S1Shared::kVersion;
         shared_->pid = GetCurrentProcessId();
         shared_->gain = kGain;
-        std::swprintf(section_status_, 96, L"OK (Global\\ResonanceS1%ls)", err == ERROR_ALREADY_EXISTS ? L", reused" : L"");
+        std::swprintf(section_status_, 96, L"OK (%ls%ls)", kS1SectionGlobal, reused ? L", reused" : L"");
+        if (!reused) log_section();
+    }
+
+    void log_section() noexcept {
+        try {
+            s1_log(L"section object: %ls", s1::object_path(section_).c_str());
+            s1_log(L"section security: %ls", s1::object_sddl(section_).c_str());
+        } catch (...) {
+            s1_log(L"section security: out of memory");
+        }
+        // The creator's handle works whatever the DACL says. A second APO instance has to pass
+        // the access check, so ask for the same access by name.
+        HANDLE again = OpenFileMappingW(kS1OwnerAccess, FALSE, kS1SectionGlobal);
+        const DWORD err = GetLastError();
+        if (again) {
+            s1_log(L"section reopened by name from this process: OK");
+            CloseHandle(again);
+        } else {
+            s1_log(L"section reopened by name from this process: FAILED, Win32 error %lu", err);
+        }
     }
     void close_section() {
         if (shared_) UnmapViewOfFile(shared_);
@@ -305,6 +397,8 @@ private:
     UINT32 rate_ = 48000;
     HANDLE section_ = nullptr;
     S1Shared* shared_ = nullptr;
+    LONG mail_seen_[S1Shared::kMailboxes] = {};
+    LONG64 mail_call_[S1Shared::kMailboxes] = {};
     wchar_t section_status_[96] = L"not opened";
 };
 
@@ -395,7 +489,7 @@ STDAPI DllCanUnloadNow() {
 }
 
 // Registers the COM class and the APO description (what RegisterAPO in the SDK library
-// writes). Attaching the APO to an endpoint is a separate step (s1tool attach).
+// writes). Attaching the APO to an endpoint is a separate step (s1tool run3).
 STDAPI DllRegisterServer() {
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(g_module, path, MAX_PATH);

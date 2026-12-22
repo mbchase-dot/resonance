@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "res/dsp/gain.hpp"
@@ -64,6 +65,30 @@ TEST_CASE("Gain clamps out-of-range values") {
     Block b(&p, 1, 64);
     g.process(b);
     CHECK(x[0] == doctest::Approx(db_to_linear(24.0)));
+}
+
+TEST_CASE("Gain ignores NaN and infinite values, and re-sending the target does not restart the ramp") {
+    std::vector<double> out[2];
+    for (int k = 0; k < 2; ++k) {
+        GainEffect g;
+        Arena arena(64);
+        REQUIRE(g.prepare({48000.0, 1, 96}, arena));
+        g.set_param(GainEffect::kGainDb, -6.0);
+        out[k].assign(1920, 1.0); // twice the ramp
+        for (std::size_t at = 0; at < out[k].size(); at += 96) {
+            if (k == 1) {
+                g.set_param(GainEffect::kGainDb, std::numeric_limits<double>::quiet_NaN());
+                g.set_param(GainEffect::kGainDb, std::numeric_limits<double>::infinity());
+                g.set_param(GainEffect::kGainDb, -std::numeric_limits<double>::infinity());
+                g.set_param(GainEffect::kGainDb, -6.0);
+            }
+            double* p = out[k].data() + at;
+            Block b(&p, 1, 96);
+            g.process(b);
+        }
+    }
+    CHECK(std::memcmp(out[0].data(), out[1].data(), out[0].size() * sizeof(double)) == 0);
+    CHECK(out[1].back() == doctest::Approx(std::pow(10.0, -0.3)).epsilon(1e-12));
 }
 
 TEST_CASE("Arena aligns and refuses overflow") {

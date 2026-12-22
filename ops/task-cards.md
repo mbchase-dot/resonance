@@ -170,4 +170,17 @@ Each card: the engineer reproduces the defect with a test that fails first, then
 
 **FIX-PLT (Platform Audio Engineer): S1 open items.** Read the shared memory from a normal user while audio plays; find why EFX never loads.
 
-Backlog: **DSP-2b**: graphic EQ that lands on the slider values (today neighbouring bands add up: all at +6 dB gives +9.9 dB at 1 kHz). Needs Mason's preference on the sound.
+## Fix round 2 (from QA-ROUND2)
+
+Same rules: failing test first, separate QA recheck. Defect ids are in `docs/qa/QA-ROUND2.md`.
+
+**FIX-DSP-2 (DSP Engineer).** L1, L2, L3, DSP test gaps.
+- Ceiling criterion made precise, not looser: over a corpus that includes pink and white noise, clipped mixes with full-band hi-hats, square waves and tones at 44.1 and 48 kHz, the true peak read by an independent 16x meter (Kaiser, 128 taps per point) is at most the ceiling. Steady tones still land no more than 0.3 dB below it.
+
+**FIX-FX-2 (Effects Engineer).** F1 to F5 (a structural change is heard within 150 ms for typical racks, and the -80 dBFS limit still holds), F6, F7 where simple, graph and rack test gaps.
+
+**FIX-UI-2 (UI Engineer).** U1 to U6.
+
+**FIX-PLT-2 (Platform Audio Engineer).** V1 to V7. Needed before the VM run.
+
+Backlog: **DSP-2b**: graphic EQ that lands on the slider values (today neighbouring bands add up: all at +6 dB gives +9.9 dB at 1 kHz). Needs Mason's preference on the sound. **CFG-1**: connect pre-amp auto-protection to profiles and the tray (L4).

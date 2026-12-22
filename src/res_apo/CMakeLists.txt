@@ -10,9 +10,10 @@ if(MINGW)
 endif()
 res_set_warnings(res_s1_apo)
 
-add_executable(s1tool win/s1tool.cpp)
+add_executable(s1tool win/s1tool.cpp win/s1_audio.cpp win/s1_env.cpp win/s1_probe.cpp win/s1_regfx.cpp win/s1_run3.cpp
+                      win/s1_selftest.cpp win/s1_userread.cpp)
 target_compile_definitions(s1tool PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(s1tool PRIVATE ole32 advapi32 uuid)
+target_link_libraries(s1tool PRIVATE ole32 advapi32 user32 uuid)
 if(MINGW)
   target_link_options(s1tool PRIVATE -municode)
 endif()

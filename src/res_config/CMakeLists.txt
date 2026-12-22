@@ -8,6 +8,7 @@ FetchContent_Declare(tomlplusplus
 FetchContent_MakeAvailable(tomlplusplus)
 
 add_library(res_config STATIC
+  src/detail.cpp
   src/eq_profile.cpp
   src/profile.cpp
 )

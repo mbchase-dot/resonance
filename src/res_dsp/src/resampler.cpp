@@ -5,6 +5,9 @@
 #include <numbers>
 #include <numeric>
 
+#include "res/dsp/denormals.hpp"
+#include "res/dsp/stream.hpp"
+
 namespace res::dsp {
 
 namespace {
@@ -20,15 +23,22 @@ double bessel_i0(double x) {
 } // namespace
 
 bool Resampler::prepare(std::uint32_t in_rate, std::uint32_t out_rate, std::uint32_t channels, Quality q) {
+    taps_ = 0; // until everything below has worked out
+    // A negative rate passed by mistake arrives here as a huge unsigned one.
+    if (in_rate < kMinRate || in_rate > kMaxRate || out_rate < kMinRate || out_rate > kMaxRate) return false;
+    if (channels == 0 || channels > kMaxChannels) return false;
+    if (q.taps_per_phase > 4096 || !(q.kaiser_beta >= 0.0 && q.kaiser_beta <= 40.0) ||
+        !(q.passband > 0.0 && q.passband <= 1.0))
+        return false;
     const std::uint32_t g = std::gcd(in_rate, out_rate);
+    if (out_rate / g > 2048 || in_rate / g > 2048) return false;
     L_ = out_rate / g;
     M_ = in_rate / g;
-    if (L_ > 2048 || M_ > 2048 || channels == 0) return false;
     channels_ = channels;
-    taps_ = std::max(8, q.taps_per_phase);
+    const int taps = std::max(8, q.taps_per_phase);
 
     // Prototype low-pass at the upsampled rate (in_rate * L), cutoff at passband * lower Nyquist.
-    const std::size_t n = static_cast<std::size_t>(taps_) * L_;
+    const std::size_t n = static_cast<std::size_t>(taps) * L_;
     const double fc = q.passband * 0.5 * std::min(1.0, static_cast<double>(L_) / M_) / L_; // cycles/sample
     const double centre = (static_cast<double>(n) - 1.0) / 2.0;
     const double i0b = bessel_i0(q.kaiser_beta);
@@ -43,11 +53,12 @@ bool Resampler::prepare(std::uint32_t in_rate, std::uint32_t out_rate, std::uint
     // inner loop walks history forwards.
     table_.assign(n, 0.0);
     for (std::uint32_t p = 0; p < L_; ++p)
-        for (int k = 0; k < taps_; ++k)
-            table_[static_cast<std::size_t>(p) * taps_ + static_cast<std::size_t>(taps_ - 1 - k)] =
+        for (int k = 0; k < taps; ++k)
+            table_[static_cast<std::size_t>(p) * taps + static_cast<std::size_t>(taps - 1 - k)] =
                 proto[p + static_cast<std::size_t>(k) * L_];
 
-    history_.assign(static_cast<std::size_t>(channels_) * 2 * taps_, 0.0);
+    history_.assign(static_cast<std::size_t>(channels_) * 2 * taps, 0.0);
+    taps_ = taps;
     reset();
     return true;
 }
@@ -59,10 +70,12 @@ void Resampler::reset() noexcept {
 }
 
 std::size_t Resampler::max_output(std::size_t in_frames) const noexcept {
-    return (in_frames * L_) / M_ + 2;
+    return taps_ == 0 ? 0 : (in_frames * L_) / M_ + 2;
 }
 
 std::size_t Resampler::process(const double* const* in, std::size_t in_frames, double* const* out) noexcept {
+    if (taps_ == 0) return 0; // not prepared
+    const ScopedFlushDenormals flush;
     const std::size_t taps = static_cast<std::size_t>(taps_);
     std::size_t produced = 0;
     for (std::size_t i = 0; i < in_frames; ++i) {

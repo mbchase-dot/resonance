@@ -13,8 +13,14 @@
 // The dry path is delayed by the slot's latency so dry and wet stay aligned, and the
 // rack's latency is constant whatever is bypassed.
 //
-// Parameter ids: slot << kSlotShift | id. id < kRackFieldBase goes to the slot's effect;
-// kBypass and kWetDry are the rack's own fields for that slot.
+// Parameter ids: slot id << kSlotShift | id. id < kRackFieldBase goes to the slot's effect;
+// kBypass and kWetDry are the rack's own fields for that slot. A slot's id is its final position
+// unless add() is given one. Give each effect a fixed id if the rack can be reordered while it
+// plays: old and new rack then agree on what a parameter record means during the swap.
+//
+// prepare() refuses streams with no or more than dsp::kMaxChannels channels. Blocks longer than
+// max_block_frames are processed in pieces. If prepare() failed, or a block has more channels
+// than prepared for, process() leaves the audio untouched.
 
 #include <atomic>
 #include <cstdint>
@@ -46,14 +52,17 @@ public:
     static constexpr dsp::ParamId kWetDry = 0xFF01;  // 0..1
     static constexpr double kRampMs = 10.0;
     static constexpr std::size_t kMaxSlots = 32;
+    static constexpr std::uint16_t kAutoId = 0xFFFF;
 
-    static constexpr dsp::ParamId param(std::size_t slot, dsp::ParamId id) {
-        return static_cast<dsp::ParamId>(slot << kSlotShift) | id;
+    static constexpr dsp::ParamId param(std::size_t slot_id, dsp::ParamId id) {
+        return static_cast<dsp::ParamId>(slot_id << kSlotShift) | id;
     }
 
     // Control thread, before prepare(). Slots keep the order they were added in, except
-    // pinned_last slots, which move to the end. Returns false if the rack is full.
-    bool add(std::unique_ptr<dsp::Effect> effect, SlotState initial = {}, bool pinned_last = false);
+    // pinned_last slots, which move to the end. Returns false if the rack is full. Two slots with
+    // the same id make prepare() fail.
+    bool add(std::unique_ptr<dsp::Effect> effect, SlotState initial = {}, bool pinned_last = false,
+             std::uint16_t slot_id = kAutoId);
 
     bool prepare(const dsp::StreamSpec& spec, dsp::Arena& arena) override;
     void process(dsp::Block& block) noexcept override;
@@ -62,13 +71,15 @@ public:
     std::uint32_t tail_samples() const override;
     dsp::EffectInfo info() const override;
 
-    // Control thread. Valid after prepare().
+    // Control thread. Valid after prepare(). `slot` is the position in the chain.
     std::size_t size() const noexcept { return slots_.size(); }
+    std::size_t position_of(std::size_t slot_id) const noexcept; // size() if there is none
     dsp::Effect& effect(std::size_t slot) noexcept { return *slots_[slot]->effect; }
     SlotCost cost(std::size_t slot) const noexcept;
     bool running(std::size_t slot) const noexcept; // effect still being processed (on, or tail)
 
-    // Measures CPU per slot with a steady clock (on by default). Tests turn it off.
+    // Measures CPU per slot with a steady clock (on by default). Tests turn it off. A slot that
+    // has stopped costs 0.
     void set_metering(bool on) noexcept { metering_ = on; }
 
 private:
@@ -76,6 +87,7 @@ private:
         std::unique_ptr<dsp::Effect> effect;
         SlotState state;
         bool pinned_last = false;
+        std::uint16_t id = kAutoId;
         std::uint32_t latency = 0;
         std::uint32_t tail = 0;    // effect's tail_samples(), cached in prepare()
         dsp::LinearSmoother gain;  // input gain g
@@ -92,7 +104,9 @@ private:
         std::atomic<bool> running{false};
     };
 
+    static bool wants_to_run(const Slot& s) noexcept;
     void process_slot(Slot& s, dsp::Block& block) noexcept;
+    void process_slot_chunk(Slot& s, dsp::Block& block) noexcept;
 
     std::vector<std::unique_ptr<Slot>> slots_;
     dsp::StreamSpec spec_{};
@@ -102,6 +116,7 @@ private:
     double* w_ = nullptr;      // per-frame wet amount for the current block
     std::uint32_t latency_ = 0;
     bool metering_ = true;
+    bool ready_ = false; // prepare() succeeded
 };
 
 } // namespace res::fx

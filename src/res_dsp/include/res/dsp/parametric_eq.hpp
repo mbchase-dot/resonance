@@ -1,13 +1,18 @@
 #pragma once
 // Parametric EQ effect (DSP-1): up to 32 bands, linked / per-channel (L/R) / mid-side.
 //
-// Parameter ids: band * kBandStride + field. Continuous fields (frequency, gain, Q) ramp
-// over 20 ms; coefficients are recomputed every kCoeffInterval frames while ramping.
-// Discrete fields (type, slope, enabled, target) fade the band out over 10 ms, switch,
-// and fade it back in, so no change ever clicks.
+// Parameter ids: band * kBandStride + field. Continuous fields (frequency, gain, Q) ramp in a
+// straight line over 20 ms, and the filter is redesigned every sample of the ramp, so there is
+// no zipper noise. Discrete fields (type, slope, enabled, target) and the channel mode fade the
+// bands they affect out over 10 ms, switch, and fade them back in, so no change ever clicks.
+// Sending the value a parameter already has does nothing. NaN and infinite values are ignored.
+//
+// A peak or shelf band at 0 dB is an exact wire. It costs nothing, and moving its gain away
+// from 0 dB and back needs no fade.
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 #include "res/dsp/biquad.hpp"
 #include "res/dsp/effect.hpp"
@@ -19,7 +24,6 @@ class ParametricEq final : public Effect {
 public:
     static constexpr int kMaxBands = 32;
     static constexpr ParamId kBandStride = 16;
-    static constexpr std::uint32_t kCoeffInterval = 32;
 
     enum Field : ParamId {
         kType = 0,     // FilterType as a number
@@ -49,28 +53,53 @@ public:
     // using the target values. Control thread only (UI graph, tests).
     double response_db(double freq_hz, int channel = 0) const noexcept;
 
+    // The enabled filters that shape `channel` (as for response_db), at their target values, for
+    // auto_preamp_db(). Control thread only (allocates).
+    std::vector<FilterSpec> filters(int channel = 0) const;
+
 private:
+    static constexpr std::uint32_t kChunk = 64; // frames processed per band at a time
+
+    // The signal a band filters. Follows from the channel mode and the band's target.
+    // Filtering both channels the same way is also filtering mid and side the same way, so a
+    // band on Both is All in every mode and a mode switch leaves it alone.
+    enum class Route : std::uint8_t { All, Left, Right, Mid, Side };
+
+    struct Discrete {
+        FilterType type = FilterType::Peak;
+        int slope_db = 12;
+        bool enabled = false;
+        Route route = Route::All;
+    };
+
     struct Band {
         FilterSpec target{};          // what the user asked for
-        FilterSpec live{};            // what is currently designed (discrete fields)
         bool enabled_target = false;
-        bool enabled_live = false;
         BandTarget where_target = BandTarget::Both;
-        BandTarget where_live = BandTarget::Both;
+
+        Discrete live{};              // what is running now
         LinearSmoother freq, gain, q; // continuous fields
         LinearSmoother mix;           // 0 = band bypassed, 1 = band fully in
-        SectionSet coeffs;
-        std::array<std::array<Biquad, kMaxSections>, kMaxChannels> state{};
+        SectionSet coeffs;            // for the smoothers' current values
+        std::array<std::array<BiquadState, kMaxSections>, kMaxChannels> state{};
+        bool running = false;         // false = the band is a wire and is skipped
         bool pending_switch = false;  // fading out to apply discrete changes
     };
 
-    void redesign(Band& b) noexcept;
-    bool band_applies(const Band& b, std::uint32_t ch) const noexcept;
-    static void apply_discrete(Band& b) noexcept;
+    Route route(const Band& b) const noexcept;
+    bool applies_to(const Band& b, int channel) const noexcept;
+    void update_discrete(Band& b) noexcept;
+    void switch_over(Band& b) noexcept;
+    void settle(Band& b) noexcept;
+    void design_ramp(Band& b, std::uint32_t frames) noexcept;
+    void process_chunk(Band& b, double* const* channels, std::uint32_t chans, std::uint32_t frames) noexcept;
+    double design_freq(double freq_hz) const noexcept;
 
     StreamSpec spec_{};
     ChannelMode mode_ = ChannelMode::Linked;
     std::array<Band, kMaxBands> bands_{};
+    // Scratch for design_ramp(): the sections for each frame of the current chunk.
+    std::array<std::array<BiquadCoeffs, kMaxSections>, kChunk> ramp_{};
 };
 
 } // namespace res::dsp

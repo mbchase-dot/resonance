@@ -18,6 +18,7 @@ add_executable(res_tests
   test_eq.cpp
   test_limiter.cpp
   test_geq_dither.cpp
+  test_auto_preamp.cpp
   test_graph.cpp
   test_resampler.cpp
   test_rt_safety.cpp
@@ -25,6 +26,7 @@ add_executable(res_tests
   test_rack.cpp
   test_harness.cpp
   test_profile.cpp
+  test_config_fuzz.cpp
   harness.cpp
   rt_guard.cpp
 )

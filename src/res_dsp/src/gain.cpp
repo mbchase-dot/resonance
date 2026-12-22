@@ -8,7 +8,8 @@ namespace res::dsp {
 
 namespace {
 constexpr std::array<ParamInfo, 1> kParams{{
-    {GainEffect::kGainDb, "Gain", "dB", -24.0, 24.0, 0.0, 20.0},
+    // Down to -60 dB: as the pre-amp it must be able to cancel any realistic EQ boost.
+    {GainEffect::kGainDb, "Gain", "dB", -60.0, 24.0, 0.0, 20.0},
 }};
 } // namespace
 
@@ -37,8 +38,10 @@ void GainEffect::process(Block& block) noexcept {
 }
 
 void GainEffect::set_param(ParamId id, double value) noexcept {
-    if (id != kGainDb) return;
-    target_db_ = std::clamp(value, kParams[0].min_value, kParams[0].max_value);
+    if (id != kGainDb || !std::isfinite(value)) return; // NaN or infinite: keep the last good value
+    const double db = std::clamp(value, kParams[0].min_value, kParams[0].max_value);
+    if (db == target_db_) return; // don't restart a ramp that is already on its way there
+    target_db_ = db;
     gain_.set_target(target_db_ == 0.0 ? 1.0 : db_to_linear(target_db_));
 }
 

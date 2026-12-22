@@ -4,6 +4,7 @@
 
 #include <doctest/doctest.h>
 
+#include "eq_reference.hpp"
 #include "harness.hpp"
 #include "res/dsp/gain.hpp"
 #include "res/dsp/parametric_eq.hpp"
@@ -40,7 +41,12 @@ TEST_CASE("sweep harness: correct EQ passes, a 3% frequency error is caught") {
     three_bands(broken, 1.03); // deliberate bug: wrong centre frequencies
     res::test::settle(good, spec); // let ramps finish so the impulse response is of the final filter
     res::test::settle(broken, spec);
-    auto expected = [&](double f) { return good.response_db(f); };
+    const FilterSpec bands[] = {{FilterType::Peak, 80, 6, 0.8, 12}, {FilterType::Peak, 1000, -4, 2.0, 12}, {FilterType::Peak, 6000, 3, 1.0, 12}};
+    auto expected = [&](double f) { // independent of the engine's own design code
+        double db = 0;
+        for (const auto& b : bands) db += res::test::reference_db(b, f, spec.sample_rate);
+        return db;
+    };
     CHECK(sweep_max_deviation_db(good, spec, expected) < 0.01);
     CHECK(sweep_max_deviation_db(broken, spec, expected) > 0.2);
 }

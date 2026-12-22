@@ -24,6 +24,7 @@ GraphicEq::GraphicEq(Layout layout) : layout_(layout) {
         eq_.set_param(P::param(i, P::kFreq), c[static_cast<std::size_t>(i)]);
         eq_.set_param(P::param(i, P::kQ), q);
         eq_.set_param(P::param(i, P::kGain), 0.0);
+        eq_.set_param(P::param(i, P::kEnabled), 1.0); // a band at 0 dB is a wire, so no need to switch it off
     }
 }
 
@@ -37,10 +38,7 @@ bool GraphicEq::prepare(const StreamSpec& spec, Arena& arena) { return eq_.prepa
 void GraphicEq::set_param(ParamId band, double gain_db) noexcept {
     using P = ParametricEq;
     if (band >= centres().size()) return;
-    const int b = static_cast<int>(band);
-    eq_.set_param(P::param(b, P::kGain), gain_db);
-    // A band at 0 dB is switched off so a flat graphic EQ stays bit-identical.
-    eq_.set_param(P::param(b, P::kEnabled), gain_db != 0.0 ? 1.0 : 0.0);
+    eq_.set_param(P::param(static_cast<int>(band), P::kGain), gain_db);
 }
 
 EffectInfo GraphicEq::info() const {

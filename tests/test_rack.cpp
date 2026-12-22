@@ -1,92 +1,31 @@
 // FX-1: effects rack (bypass, wet/dry, tails, latency compensation, pinned limiter, rt safety).
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #include <doctest/doctest.h>
 
 #include "res/dsp/gain.hpp"
+#include "res/dsp/graph.hpp"
 #include "res/dsp/limiter.hpp"
+#include "res/dsp/parametric_eq.hpp"
 #include "res/fx/rack.hpp"
 #include "rt_guard.hpp"
+#include "test_effects.hpp"
 
 using namespace res::dsp;
+using res::test::Drive;
+using res::test::Echo;
+using res::test::LatencyEffect;
+using res::test::Probe;
 using res::fx::Rack;
 using res::fx::SlotState;
 
 namespace {
-
-// Feedback echo: y = x + fb * y[n - D]. Tail: long enough for the echo to die away.
-class Echo final : public Effect {
-public:
-    explicit Echo(std::uint32_t delay, double fb = 0.5) : d_(delay), fb_(fb) {}
-    bool prepare(const StreamSpec& spec, Arena& arena) override {
-        ch_ = spec.channels;
-        buf_ = arena.allocate<double>(static_cast<std::size_t>(ch_) * d_);
-        return buf_ != nullptr;
-    }
-    void process(Block& b) noexcept override {
-        std::uint32_t pos = pos_;
-        for (std::uint32_t c = 0; c < b.channel_count(); ++c) {
-            double* line = buf_ + static_cast<std::size_t>(c) * d_;
-            pos = pos_;
-            for (double& x : b.channel(c)) {
-                const double y = x + fb_ * line[pos];
-                line[pos] = y;
-                x = y;
-                if (++pos == d_) pos = 0;
-            }
-        }
-        pos_ = pos;
-    }
-    void set_param(ParamId, double) noexcept override {}
-    void reset() noexcept override { std::fill_n(buf_, static_cast<std::size_t>(ch_) * d_, 0.0); pos_ = 0; }
-    std::uint32_t tail_samples() const override { return d_ * 40; } // 0.5^40: inaudible
-    EffectInfo info() const override { return {"test.echo", "Echo", {}, {}, 0, 0}; }
-
-private:
-    std::uint32_t d_;
-    double fb_;
-    std::uint32_t ch_ = 0;
-    double* buf_ = nullptr;
-    std::uint32_t pos_ = 0;
-};
-
-// Pure delay that reports its latency (stands in for a look-ahead effect).
-class LatencyEffect final : public Effect {
-public:
-    explicit LatencyEffect(std::uint32_t l) : l_(l) {}
-    bool prepare(const StreamSpec& spec, Arena& arena) override {
-        ch_ = spec.channels;
-        buf_ = arena.allocate<double>(static_cast<std::size_t>(ch_) * l_);
-        return buf_ != nullptr;
-    }
-    void process(Block& b) noexcept override {
-        std::uint32_t pos = pos_;
-        for (std::uint32_t c = 0; c < b.channel_count(); ++c) {
-            double* line = buf_ + static_cast<std::size_t>(c) * l_;
-            pos = pos_;
-            for (double& x : b.channel(c)) {
-                const double y = line[pos];
-                line[pos] = x;
-                x = y;
-                if (++pos == l_) pos = 0;
-            }
-        }
-        pos_ = pos;
-    }
-    void set_param(ParamId, double) noexcept override {}
-    void reset() noexcept override { std::fill_n(buf_, static_cast<std::size_t>(ch_) * l_, 0.0); pos_ = 0; }
-    std::uint32_t tail_samples() const override { return 0; }
-    EffectInfo info() const override { return {"test.latency", "Latency", {}, {}, 0, l_}; }
-
-private:
-    std::uint32_t l_, ch_ = 0;
-    double* buf_ = nullptr;
-    std::uint32_t pos_ = 0;
-};
 
 class Tagged final : public Effect { // identifies slot order
 public:
@@ -253,6 +192,356 @@ TEST_CASE("rack process and set_param do not allocate; CPU meter reports") {
         t += 256;
     }
     CHECK(res::test::rt_allocations() == 0);
+    CHECK(res::test::rt_frees() == 0);
     CHECK(g.rack.cost(2).avg_us_per_block > 0.0);
     CHECK(g.rack.cost(2).peak_us_per_block >= g.rack.cost(2).avg_us_per_block);
+}
+
+// ---- Guards ----
+
+namespace {
+SlotState slot_on(double wet = 1.0) {
+    SlotState s;
+    s.bypassed = false;
+    s.wet_dry = wet;
+    return s;
+}
+
+// Renders `frames` of a sine through a rack that uses every path (mix, latency, tail), in blocks
+// of `block`, with bypass and wet/dry changes at fixed times.
+std::array<std::vector<double>, 2> render(std::uint32_t max_block, std::uint32_t block) {
+    const StreamSpec spec{48000, 2, max_block};
+    Arena arena(1 << 22);
+    Rack rack;
+    auto probe = std::make_unique<Probe>(0.8);
+    Probe* seen = probe.get();
+    REQUIRE(rack.add(std::make_unique<Echo>(700, 0.5), slot_on(0.6)));
+    REQUIRE(rack.add(std::make_unique<LatencyEffect>(100), slot_on(0.5)));
+    REQUIRE(rack.add(std::move(probe), slot_on()));
+    REQUIRE(rack.add(std::make_unique<TruePeakLimiter>(), slot_on(), true));
+    REQUIRE(rack.prepare(spec, arena));
+    std::array<std::vector<double>, 2> out;
+    std::vector<double> l(block), r(block);
+    for (std::uint32_t t = 0; t < 32000; t += block) {
+        if (t == 3200) rack.set_param(Rack::param(0, Rack::kBypass), 1);
+        if (t == 6400) rack.set_param(Rack::param(1, Rack::kWetDry), 1.0);
+        if (t == 9600) rack.set_param(Rack::param(1, Rack::kBypass), 1);
+        if (t == 12800) rack.set_param(Rack::param(0, Rack::kBypass), 0);
+        for (std::uint32_t i = 0; i < block; ++i) {
+            l[i] = 1.9 * sine(t + i);
+            r[i] = -0.7 * sine(t + i + 5);
+        }
+        std::array<double*, 2> p{l.data(), r.data()};
+        Block b(p.data(), 2, block);
+        rack.process(b);
+        out[0].insert(out[0].end(), l.begin(), l.end());
+        out[1].insert(out[1].end(), r.begin(), r.end());
+    }
+    CHECK(seen->within_spec_);
+    return out;
+}
+} // namespace
+
+TEST_CASE("rack: blocks longer than max_block_frames are split; block size 1 works") {
+    const auto normal = render(64, 64);
+    CHECK(render(64, 3200) == normal);  // 50 times the announced maximum
+    CHECK(render(3200, 3200) == normal);
+    CHECK(render(1, 1) == normal);
+    CHECK(render(64, 1) == normal);
+}
+
+TEST_CASE("rack: unsupported streams are refused and pass through untouched") {
+    for (std::uint32_t channels : {0u, 17u, 64u}) {
+        Rack rack;
+        Arena arena(1 << 22);
+        REQUIRE(rack.add(std::make_unique<GainEffect>(), slot_on(0.5)));
+        CHECK_FALSE(rack.prepare({48000, channels, 256}, arena));
+        std::vector<std::vector<double>> x(64, std::vector<double>(300, 0.5));
+        std::vector<double*> p;
+        for (auto& ch : x) p.push_back(ch.data());
+        Block b(p.data(), 64, 300);
+        rack.set_param(Rack::param(0, GainEffect::kGainDb), -20);
+        rack.process(b);
+        rack.reset();
+        rack.process(b);
+        for (const auto& ch : x) REQUIRE(ch == std::vector<double>(300, 0.5));
+    }
+}
+
+TEST_CASE("rack: a block with more channels than prepared passes through untouched") {
+    Rig g;
+    REQUIRE(g.rack.add(std::make_unique<Echo>(10), slot_on(0.5)));
+    REQUIRE(g.rack.add(std::make_unique<Echo>(10), slot_on()));
+    REQUIRE(g.prepare());
+    for (std::uint32_t channels : {3u, 16u, 17u}) {
+        std::vector<std::vector<double>> x(channels, std::vector<double>(256, 0.5));
+        std::vector<double*> p;
+        for (auto& ch : x) p.push_back(ch.data());
+        Block b(p.data(), channels, 256);
+        g.rack.process(b);
+        for (const auto& ch : x) REQUIRE(ch == std::vector<double>(256, 0.5));
+    }
+}
+
+TEST_CASE("rack: a failed prepare() after a good one leaves a wire, and a new prepare() recovers") {
+    Rig g;
+    REQUIRE(g.rack.add(std::make_unique<Echo>(100), slot_on()));
+    REQUIRE(g.prepare());
+    Arena tiny(64);
+    CHECK_FALSE(g.rack.prepare(g.spec, tiny));
+    std::vector<double> out;
+    std::uint32_t t = 0;
+    g.run(256, sine, out, t);
+    for (std::uint32_t i = 0; i < 256; ++i) REQUIRE(out[i] == sine(i));
+    REQUIRE(g.prepare());
+    g.run(256, sine, out, t);
+    CHECK(out[256 + 200] != sine(256 + 200));
+}
+
+// ---- Reorder under playback ----
+
+namespace {
+std::unique_ptr<ParametricEq> slot_eq() {
+    using P = ParametricEq;
+    auto eq = std::make_unique<P>();
+    const double f[] = {60, 900, 7000}, g[] = {7, -5, 4};
+    for (int b = 0; b < 3; ++b) {
+        eq->set_param(P::param(b, P::kFreq), f[b]);
+        eq->set_param(P::param(b, P::kGain), g[b]);
+        eq->set_param(P::param(b, P::kQ), 2);
+        eq->set_param(P::param(b, P::kEnabled), 1);
+    }
+    return eq;
+}
+
+std::unique_ptr<Graph> as_graph(std::unique_ptr<Rack> rack, const StreamSpec& spec) {
+    auto g = std::make_unique<Graph>();
+    g->add(std::move(rack));
+    REQUIRE(g->prepare(spec, 1 << 22));
+    return g;
+}
+
+std::vector<double> play(GraphHost& host, std::uint32_t from, std::uint32_t frames) {
+    std::vector<double> out, l(480), r(480);
+    for (std::uint32_t t = from; t < from + frames; t += 480) {
+        for (std::uint32_t i = 0; i < 480; ++i) {
+            l[i] = 1.8 * sine(t + i); // 0.9 peak
+            r[i] = -l[i];
+        }
+        std::array<double*, 2> p{l.data(), r.data()};
+        Block b(p.data(), 2, 480);
+        host.process(b);
+        out.insert(out.end(), l.begin(), l.end());
+    }
+    return out;
+}
+
+double worst_db(const std::vector<double>& a, const std::vector<double>& b) {
+    double worst = 1e-20;
+    for (std::size_t i = 0; i < a.size(); ++i) worst = std::max(worst, std::abs(a[i] - b[i]));
+    return 20 * std::log10(worst);
+}
+} // namespace
+
+TEST_CASE("reordering linear effects under playback leaves no residual") {
+    // EQ and echo are linear, so their order makes no difference to the sound: whatever is left
+    // between "reordered" and "never reordered" is the click.
+    const StreamSpec spec{48000, 2, 480};
+    auto build = [&](bool eq_first) {
+        auto rack = std::make_unique<Rack>();
+        if (eq_first) REQUIRE(rack->add(slot_eq(), slot_on()));
+        REQUIRE(rack->add(std::make_unique<Echo>(3000, 0.5), slot_on(0.4)));
+        if (!eq_first) REQUIRE(rack->add(slot_eq(), slot_on()));
+        return as_graph(std::move(rack), spec);
+    };
+    GraphHost reordered(spec), steady(spec);
+    auto g = build(true);
+    REQUIRE(reordered.submit(g));
+    g = build(true);
+    REQUIRE(steady.submit(g));
+    auto a = play(reordered, 0, 96000), b = play(steady, 0, 96000);
+    CHECK(a == b);
+    g = build(false);
+    REQUIRE(reordered.submit(g));
+    a = play(reordered, 96000, 144000);
+    b = play(steady, 96000, 144000);
+    CHECK_FALSE(reordered.crossfading());
+    CHECK(reordered.collect() == 1);
+    CHECK(worst_db(a, b) < -80);
+}
+
+TEST_CASE("reordering effects that do not commute is a clean crossfade, with the limiter still last") {
+    const StreamSpec spec{48000, 2, 480};
+    auto build = [&](bool drive_first) {
+        auto rack = std::make_unique<Rack>();
+        REQUIRE(rack->add(std::make_unique<TruePeakLimiter>(), slot_on(), true));
+        if (drive_first) REQUIRE(rack->add(std::make_unique<Drive>(), slot_on()));
+        REQUIRE(rack->add(slot_eq(), slot_on()));
+        if (!drive_first) REQUIRE(rack->add(std::make_unique<Drive>(), slot_on()));
+        return as_graph(std::move(rack), spec);
+    };
+    GraphHost host(spec), only_old(spec), only_new(spec);
+    auto g = build(true);
+    REQUIRE(host.submit(g));
+    g = build(true);
+    REQUIRE(only_old.submit(g));
+    g = build(false);
+    REQUIRE(only_new.submit(g));
+    play(host, 0, 48000);
+    play(only_old, 0, 48000);
+    play(only_new, 0, 48000);
+    g = build(false);
+    REQUIRE(host.submit(g));
+    const auto y = play(host, 48000, 144000), a = play(only_old, 48000, 144000), b = play(only_new, 48000, 144000);
+    CHECK_FALSE(host.crossfading());
+    CHECK(worst_db(a, b) > -20); // the order does matter here
+    std::size_t start = 0;
+    while (start < y.size() && y[start] == a[start]) ++start;
+    start = start / 480 * 480;
+    std::vector<double> ideal(y.size());
+    for (std::size_t i = 0; i < y.size(); ++i) {
+        const double t = i < start ? 0.0 : std::min(1.0, static_cast<double>(i - start) / 960.0);
+        ideal[i] = (1 - t) * a[i] + t * b[i];
+    }
+    CHECK(worst_db(y, ideal) < -80);
+}
+
+TEST_CASE("fixed slot ids: parameters follow the effect through a reorder") {
+    const StreamSpec spec{48000, 2, 480};
+    constexpr std::uint16_t kA = 40, kB = 41;
+    Probe *a1 = nullptr, *b1 = nullptr, *a2 = nullptr, *b2 = nullptr;
+    auto build = [&](bool a_first, Probe*& a, Probe*& b) {
+        auto rack = std::make_unique<Rack>();
+        auto pa = std::make_unique<Probe>(), pb = std::make_unique<Probe>();
+        a = pa.get();
+        b = pb.get();
+        if (a_first) REQUIRE(rack->add(std::move(pa), slot_on(), false, kA));
+        REQUIRE(rack->add(std::move(pb), slot_on(), false, kB));
+        if (!a_first) REQUIRE(rack->add(std::move(pa), slot_on(), false, kA));
+        auto g = as_graph(std::move(rack), spec);
+        g->set_warmup_frames(4800);
+        return g;
+    };
+    GraphHost host(spec);
+    auto g = build(true, a1, b1);
+    REQUIRE(host.submit(g));
+    play(host, 0, 480);
+    g = build(false, a2, b2);
+    REQUIRE(host.submit(g));
+    play(host, 480, 480);
+    REQUIRE(host.warming_up());
+    REQUIRE(host.send_param({0, Rack::param(kA, 0), 0.25}));
+    REQUIRE(host.send_param({0, Rack::param(kB, 0), 0.5}));
+    play(host, 960, 480);
+    CHECK(a1->gain_ == 0.25);
+    CHECK(b1->gain_ == 0.5);
+    CHECK(a2->gain_ == 0.25);
+    CHECK(b2->gain_ == 0.5);
+}
+
+TEST_CASE("slot ids: position by default, found after pinning, never shared") {
+    Rig g;
+    REQUIRE(g.rack.add(std::make_unique<TruePeakLimiter>(), {}, true, 7));
+    REQUIRE(g.rack.add(std::make_unique<Tagged>(1)));
+    REQUIRE(g.rack.add(std::make_unique<Tagged>(2), {}, false, 9));
+    REQUIRE(g.prepare());
+    CHECK(g.rack.position_of(0) == 0);
+    CHECK(g.rack.position_of(9) == 1);
+    CHECK(g.rack.position_of(7) == 2);
+    CHECK(g.rack.position_of(1) == g.rack.size()); // that position has id 9
+
+    Rig twice;
+    REQUIRE(twice.rack.add(std::make_unique<Tagged>(1)));               // id 0, its position
+    REQUIRE(twice.rack.add(std::make_unique<Tagged>(2), {}, false, 0)); // also 0
+    CHECK_FALSE(twice.prepare());
+}
+
+// ---- CPU meter ----
+
+namespace {
+// Takes a set time per block and records how long it really took, with its own clock.
+class Busy final : public Effect {
+public:
+    Busy(double us, std::vector<double>& log) : us_(us), log_(log) {}
+    bool prepare(const StreamSpec&, Arena&) override { return true; }
+    void process(Block& b) noexcept override {
+        const auto t0 = std::chrono::steady_clock::now();
+        double us = 0;
+        while (us < us_) {
+            for (double& x : b.channel(0)) x = 0.999 * x + 1e-9;
+            us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        }
+        if (log_.size() < log_.capacity()) log_.push_back(us);
+    }
+    void set_param(ParamId, double) noexcept override {}
+    void reset() noexcept override {}
+    std::uint32_t tail_samples() const override { return 0; }
+    EffectInfo info() const override { return {"test.busy", "Busy", {}, {}, 0, 0}; }
+
+private:
+    double us_;
+    std::vector<double>& log_;
+};
+
+// The same rolling window as the meter: each block moves the average by 5 %.
+double rolling(const std::vector<double>& us) {
+    return std::accumulate(us.begin() + 1, us.end(), us.front(), [](double avg, double x) { return avg + 0.05 * (x - avg); });
+}
+} // namespace
+
+TEST_CASE("CPU meter agrees with an independent timer within 10%, per slot and in total") {
+    // An interruption by another process between two clock reads can spoil a run on a busy machine.
+    // A right meter agrees in an undisturbed run; a wrong one never does.
+    bool agrees = false;
+    for (int attempt = 0; attempt < 10 && !agrees; ++attempt) {
+        Rig g;
+        std::vector<double> slow, fast, whole;
+        slow.reserve(100);
+        fast.reserve(100);
+        REQUIRE(g.rack.add(std::make_unique<Busy>(500.0, slow), slot_on()));
+        REQUIRE(g.rack.add(std::make_unique<Busy>(150.0, fast), slot_on(0.5))); // through the mixing path
+        REQUIRE(g.rack.prepare(g.spec, g.arena));
+        for (int k = 0; k < 100; ++k) {
+            Block b(g.p.data(), 2, 256);
+            const auto t0 = std::chrono::steady_clock::now();
+            g.rack.process(b);
+            whole.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+        }
+        const double a = g.rack.cost(0).avg_us_per_block, b = g.rack.cost(1).avg_us_per_block;
+        auto within = [](double x, double y) { return std::abs(x - y) <= 0.1 * y; };
+        agrees = within(a, rolling(slow)) && within(b, rolling(fast)) && within(a + b, rolling(whole));
+        MESSAGE("meter " << a << " / " << b << " us, effects' own clocks " << rolling(slow) << " / " << rolling(fast)
+                         << " us, whole rack " << rolling(whole) << " us");
+        CHECK(g.rack.cost(0).peak_us_per_block >= 0.85 * *std::max_element(slow.begin(), slow.end()));
+    }
+    CHECK(agrees);
+}
+
+TEST_CASE("CPU meter counts a block that is processed in pieces as one block") {
+    Rig g;
+    std::vector<double> log;
+    REQUIRE(g.rack.add(std::make_unique<Busy>(100.0, log), slot_on()));
+    REQUIRE(g.rack.prepare(g.spec, g.arena));
+    std::vector<double> l(256 * 4), r(256 * 4);
+    std::array<double*, 2> p{l.data(), r.data()};
+    for (int k = 0; k < 10; ++k) {
+        Block b(p.data(), 2, 256 * 4);
+        g.rack.process(b);
+    }
+    CHECK(g.rack.cost(0).avg_us_per_block >= 4 * 100);
+}
+
+TEST_CASE("CPU meter shows 0 for a slot that has stopped") {
+    Rig g;
+    REQUIRE(g.rack.add(std::make_unique<Echo>(100), slot_on()));
+    REQUIRE(g.rack.prepare(g.spec, g.arena));
+    std::vector<double> out;
+    std::uint32_t t = 0;
+    for (int b = 0; b < 10; ++b) g.run(256, sine, out, t);
+    CHECK(g.rack.cost(0).avg_us_per_block > 0.0);
+    g.rack.set_param(Rack::param(0, Rack::kBypass), 1);
+    for (int b = 0; b < 40; ++b) g.run(256, sine, out, t);
+    CHECK_FALSE(g.rack.running(0));
+    CHECK(g.rack.cost(0).avg_us_per_block == 0.0);
+    CHECK(g.rack.cost(0).peak_us_per_block == 0.0);
 }
